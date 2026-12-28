@@ -179,6 +179,10 @@
     fallbackRetried: Object.create(null),
     fallbackMeta: null,
     fallbackBestPos: 0,
+    lanUp: null,
+    recoveryHold: null,
+    lastLaunchOpts: null,
+    code4RetriedKey: "",
     lastHomeRaw: "",
     radarHomeStale: false,
     wrestlingEnabled: false,
@@ -643,8 +647,233 @@
 
   function formatPlayError(err) {
     if (contentBlocked(err)) return blockedText(err);
+    if (err && err.code === "BRAIN_NO_INTERNET") return "Velvet Brain has no internet. Check your router.";
+    if (err && err.code === "SUPERSEDED") return "Playback moved to another device";
     if (err && err.serverMessage) return err.hint ? err.serverMessage + " " + err.hint : err.serverMessage;
     return "Could not start stream";
+  }
+
+  function isLocalCandidate(c) {
+    var id = c && c.id ? String(c.id) : "";
+    return id.indexOf("local:") === 0 || id.indexOf("adapter:") === 0;
+  }
+
+  function formatHoldTime(secs) {
+    var total = Math.max(0, Math.floor(secs || 0));
+    var h = Math.floor(total / 3600);
+    var m = Math.floor((total % 3600) / 60);
+    var s = total % 60;
+    var pad = function (n) { return n < 10 ? "0" + n : String(n); };
+    return h > 0 ? (h + ":" + pad(m) + ":" + pad(s)) : (m + ":" + pad(s));
+  }
+
+  function clearRecoveryHold() {
+    var h = state.recoveryHold;
+    if (!h) return;
+    if (h.timer) clearTimeout(h.timer);
+    state.recoveryHold = null;
+  }
+
+  function holdCopyForLayer(layer) {
+    if (layer === "A") return "This TV is offline. Check its Wi-Fi or cable — we\u2019ll resume here.";
+    if (layer === "B") return "Can\u2019t reach Velvet Brain. Check that it\u2019s awake — we\u2019ll resume here.";
+    if (layer === "C") return "Velvet Brain has no internet. Check your router — we\u2019ll resume here.";
+    return "Reconnecting\u2026";
+  }
+
+  function enterRecoveryHold(layer, info) {
+    var currentLaunch = state.lastLaunchOpts;
+    if (!currentLaunch) return false;
+    var existing = state.recoveryHold;
+    var sinceMs = (info && typeof info.sinceMs === "number")
+      ? info.sinceMs
+      : (existing ? existing.sinceMs : Date.now());
+    if (existing && existing.timer) clearTimeout(existing.timer);
+    var pos = (info && info.pos > 0) ? info.pos : (existing ? existing.pos : (currentLaunch.startSecs || 0));
+    var playbackId = (info && info.playbackId) || (existing && existing.playbackId) || (state.player && state.player.playbackId) || "";
+    var hold = {
+      gen: state.playGen,
+      viewer: state.brain ? state.brain.viewer : null,
+      layer: layer,
+      launchOpts: currentLaunch,
+      playbackId: playbackId,
+      pos: pos,
+      sinceMs: sinceMs,
+      delayMs: existing ? Math.min(5000, Math.max(2000, existing.delayMs || 2000)) : 2000,
+      probeInFlight: false,
+      resuming: false,
+      paused: !!(existing && existing.paused),
+      expired: false,
+      timer: 0
+    };
+    state.recoveryHold = hold;
+    if (Date.now() - hold.sinceMs >= 600000) {
+      expireRecoveryHold(hold);
+      return true;
+    }
+    if (hold.paused) {
+      showToast("Paused — press Play to resume when reconnected.", true);
+      return true;
+    }
+    showToast(holdCopyForLayer(layer), true);
+    scheduleRecoveryCheck(hold);
+    return true;
+  }
+
+  function expireRecoveryHold(hold) {
+    if (!hold || state.recoveryHold !== hold) return;
+    if (hold.timer) {
+      clearTimeout(hold.timer);
+      hold.timer = 0;
+    }
+    hold.expired = true;
+    hold.paused = false;
+    showToast("Press Play to pick up at " + formatHoldTime(hold.pos), true);
+  }
+
+  function scheduleRecoveryCheck(hold) {
+    if (!hold || state.recoveryHold !== hold || hold.paused || hold.expired) return;
+    if (hold.timer) clearTimeout(hold.timer);
+    var elapsed = Date.now() - hold.sinceMs;
+    if (elapsed >= 600000) {
+      // 10-minute auto-resume cap: keep the hold so explicit Play can still resume it.
+      expireRecoveryHold(hold);
+      return;
+    }
+    hold.timer = setTimeout(function () {
+      if (state.recoveryHold !== hold) return;
+      runRecoveryCheck(hold);
+    }, hold.delayMs);
+    hold.delayMs = Math.min(5000, Math.floor(hold.delayMs * 1.5));
+  }
+
+  function runRecoveryCheck(hold) {
+    if (!hold || state.recoveryHold !== hold || hold.probeInFlight || hold.resuming || hold.paused || hold.expired) return;
+    if (hold.gen !== state.playGen || !state.brain || hold.viewer !== state.brain.viewer ||
+        (state.player && state.player.yielded)) {
+      clearRecoveryHold();
+      return;
+    }
+    if (Date.now() - hold.sinceMs >= 600000) {
+      expireRecoveryHold(hold);
+      return;
+    }
+    if (state.lanUp === false) {
+      hold.layer = "A";
+      showToast(holdCopyForLayer("A"), true);
+      scheduleRecoveryCheck(hold);
+      return;
+    }
+    hold.probeInFlight = true;
+    state.brain.probeHealth(state.brain.baseUrl, 2500, true).then(function (res) {
+      hold.probeInFlight = false;
+      if (state.recoveryHold !== hold || hold.resuming || hold.paused || hold.expired) return;
+      if (hold.gen !== state.playGen || !state.brain || hold.viewer !== state.brain.viewer ||
+          (state.player && state.player.yielded)) {
+        clearRecoveryHold();
+        return;
+      }
+      if (Date.now() - hold.sinceMs >= 600000) {
+        expireRecoveryHold(hold);
+        return;
+      }
+      var wanDown = !!(res && res.info && res.info.wan === "offline");
+      var route = state.player ? state.player.streamRoute : "unknown";
+      if (wanDown && route !== "local" && route !== "unknown") {
+        hold.layer = "C";
+        showToast(holdCopyForLayer("C"), true);
+        scheduleRecoveryCheck(hold);
+        return;
+      }
+      // Connectivity restored: keep hold intact and single-flight (`hold.resuming`) until
+      // launch settles so wake events cannot double-mint playback IDs and failed retries keep sinceMs.
+      hold.resuming = true;
+      var resumeOpts = {};
+      var keys = Object.keys(hold.launchOpts);
+      for (var i = 0; i < keys.length; i++) resumeOpts[keys[i]] = hold.launchOpts[keys[i]];
+      resumeOpts.gen = hold.gen;
+      resumeOpts.startSecs = hold.pos;
+      resumeOpts.isFallback = true;
+      resumeOpts.isRecovery = true;
+      resumeOpts.sinceMs = hold.sinceMs;
+      resumeOpts.recoveryHold = hold;
+      resumeOpts.expectedPlaybackId = hold.playbackId || undefined;
+      launchStreamCandidate(resumeOpts);
+    }, function () {
+      hold.probeInFlight = false;
+      if (state.recoveryHold !== hold || hold.resuming || hold.paused || hold.expired) return;
+      if (hold.gen !== state.playGen || !state.brain || hold.viewer !== state.brain.viewer) {
+        clearRecoveryHold();
+        return;
+      }
+      hold.layer = state.lanUp === false ? "A" : "B";
+      showToast(holdCopyForLayer(hold.layer), true);
+      scheduleRecoveryCheck(hold);
+    });
+  }
+
+  function diagnoseAndHandlePlaybackError(info) {
+    var code = info && info.code ? info.code : 0;
+    if (code === 1) return true; // aborted
+    // Strictly never interrupt buffered playback if video still has playable buffer and no fatal error.
+    if (info && info.bufferedAhead > 1.5 && state.player && state.player.video && !state.player.video.error) {
+      return true;
+    }
+    if (code === 3) {
+      // Confirmed decode error: report and fall back immediately.
+      if (state.player) state.player.reportOutcome("decoder_error");
+      return tryNextFallback(info ? info.pos : 0);
+    }
+    // Code 2 (network) or code 4 (ambiguous load/src): diagnose TV/Brain/WAN first
+    // before burning backups or poisoning decoder_fails.
+    if (state.lanUp === false) {
+      return enterRecoveryHold("A", info);
+    }
+    if (!state.brain || !state.brain.baseUrl) {
+      return enterRecoveryHold("B", info);
+    }
+    var errGen = state.playGen;
+    var errViewer = state.brain.viewer;
+    showToast("Reconnecting\u2026", true);
+    state.brain.probeHealth(state.brain.baseUrl, 2500, true).then(function (res) {
+      if (errGen !== state.playGen || !state.brain || errViewer !== state.brain.viewer ||
+          (state.player && state.player.yielded)) return;
+      var wanDown = !!(res && res.info && res.info.wan === "offline");
+      var route = (info && info.streamRoute) || (state.player && state.player.streamRoute) || "unknown";
+      if (wanDown && route !== "local" && route !== "unknown") {
+        enterRecoveryHold("C", info);
+        return;
+      }
+      // Brain and WAN are healthy: genuine source failure (State D).
+      // For code 4, retry the same candidate once before ever recording decoder_error.
+      var candKey = errGen + ":" + (state.lastLaunchOpts
+        ? ((state.lastLaunchOpts.candidate && state.lastLaunchOpts.candidate.id) || state.lastLaunchOpts.streamId || "")
+        : "");
+      if (code === 4 && state.lastLaunchOpts && state.code4RetriedKey !== candKey) {
+        state.code4RetriedKey = candKey;
+        var retryOpts = {};
+        var ks = Object.keys(state.lastLaunchOpts);
+        for (var i = 0; i < ks.length; i++) retryOpts[ks[i]] = state.lastLaunchOpts[ks[i]];
+        retryOpts.gen = errGen;
+        retryOpts.startSecs = info ? info.pos : 0;
+        retryOpts.isFallback = true;
+        retryOpts.isRecovery = true;
+        retryOpts.expectedPlaybackId = (info && info.playbackId) || undefined;
+        launchStreamCandidate(retryOpts);
+        return;
+      }
+      if (state.player) {
+        state.player.reportOutcome(code === 4 ? "decoder_error" : "network_error");
+      }
+      if (!tryNextFallback(info ? info.pos : 0)) {
+        showToast(settleFailedPlay(state.player, null));
+      }
+    }, function () {
+      if (errGen !== state.playGen || !state.brain || errViewer !== state.brain.viewer ||
+          (state.player && state.player.yielded)) return;
+      enterRecoveryHold(state.lanUp === false ? "A" : "B", info);
+    });
+    return true;
   }
 
   function unitProgress(mediaId, season, episode) {
@@ -664,7 +893,33 @@
     return { startSecs: startFromBeginning ? 0 : resumable, hadBookmark: resumable > 0 };
   }
 
+  function pauseRecoveryHold() {
+    var hold = state.recoveryHold;
+    if (!hold) return false;
+    if (hold.timer) {
+      clearTimeout(hold.timer);
+      hold.timer = 0;
+    }
+    hold.paused = true;
+    showToast("Paused — press Play to resume when reconnected.", true);
+    return true;
+  }
+
   function playOrReclaim(toggle) {
+    var hold = state.recoveryHold;
+    if (hold) {
+      if (toggle && !hold.paused && !hold.expired) {
+        pauseRecoveryHold();
+        return;
+      }
+      hold.sinceMs = Date.now();
+      hold.expired = false;
+      hold.paused = false;
+      hold.delayMs = 2000;
+      showToast(holdCopyForLayer(hold.layer), true);
+      runRecoveryCheck(hold);
+      return;
+    }
     var player = state.player;
     if (!player.active || !player.yielded) return toggle ? player.togglePause() : player.play();
     if (player.viewer !== state.brain.viewer) return;
@@ -1082,11 +1337,13 @@
   }
 
   function cancelPlayback() {
+    clearRecoveryHold();
     state.playGen += 1;
     state.playbackSeasonGen += 1;
     beginStreamResolve(state, null);
     state.fallbackQueue = [];
     state.fallbackMeta = null;
+    state.lastLaunchOpts = null;
     state.fallbackRetried = Object.create(null);
     state.fallbackBestPos = 0;
     state.playbackQueueCtx = null;
@@ -1865,6 +2122,8 @@
   }
 
   function startMediaPlayback(cmd) {
+    clearRecoveryHold();
+    state.code4RetriedKey = "";
     var gen = ++state.playGen;
     state.automaticGen = cmd.stream_id ? null : gen;
     var token = beginStreamResolve(state, cmd);
@@ -1953,6 +2212,8 @@
       return;
     }
     var gen = ++state.playGen;
+    clearRecoveryHold();
+    state.code4RetriedKey = "";
     state.activeResolveGen += 1;
     state.activeRequestId = null;
     var src = picked.src;
@@ -2011,6 +2272,19 @@
     var viewer = brain.viewer;
     var gen = opts.gen || state.playGen;
     function stillWanted() {
+      if (opts.isRecovery) {
+        var activeHold = opts.recoveryHold;
+        if (activeHold) {
+          if (state.recoveryHold !== activeHold || activeHold.paused || activeHold.expired) {
+            return false;
+          }
+          if (Date.now() - activeHold.sinceMs >= 600000) {
+            expireRecoveryHold(activeHold);
+            return false;
+          }
+        }
+        return gen === state.playGen && viewer === brain.viewer && !(state.player && state.player.yielded);
+      }
       return currentStart(gen, opts.manualChoice) && viewer === brain.viewer &&
         !(opts.isFallback && state.player.yielded);
     }
@@ -2041,8 +2315,21 @@
       req.direct_url = opts.directUrl;
     }
     if (opts.startSecs != null) req.start_secs = opts.startSecs;
+    if (opts.expectedPlaybackId) req.expected_playback_id = opts.expectedPlaybackId;
+    // Store reusable base launch options without transient recovery fields so later
+    // retries never inherit a stale recoveryHold or chain of old holds.
+    var savedOpts = {};
+    var oKeys = Object.keys(opts);
+    for (var oi = 0; oi < oKeys.length; oi++) {
+      var ok = oKeys[oi];
+      if (ok !== "recoveryHold" && ok !== "sinceMs" && ok !== "isRecovery" && ok !== "expectedPlaybackId") {
+        savedOpts[ok] = opts[ok];
+      }
+    }
+    state.lastLaunchOpts = savedOpts;
     return brain.playStream(req)
       .then(function (reply) {
+        if (opts.recoveryHold) opts.recoveryHold.resuming = false;
         // Stale or cancelled play: release minted lease immediately and abort
         if (!stillWanted()) {
           if (reply && reply.lease_id) brain.releaseStream(reply.lease_id, false, viewer);
@@ -2052,11 +2339,13 @@
         var url = (reply && (reply.lan_stream_url || reply.url || reply.direct_url || reply.stream_url)) ||
           opts.directUrl || (cand && cand.direct_url);
         if (cand && cand.season_pin && (!url || !confirmsPrint(cand, req, reply))) {
+          if (opts.recoveryHold && state.recoveryHold === opts.recoveryHold) clearRecoveryHold();
           if (reply && reply.lease_id) brain.releaseStream(reply.lease_id);
           failPinnedEpisode();
           return;
         }
         if (!url) {
+          if (opts.recoveryHold && state.recoveryHold === opts.recoveryHold) clearRecoveryHold();
           if (reply && reply.lease_id) brain.releaseStream(reply.lease_id);
           failStreamCandidate(cand, null, opts.startSecs || 0);
           return;
@@ -2070,6 +2359,7 @@
           viewer: viewer,
           languages: opts.languages,
           playbackId: playbackId,
+          streamRoute: (reply && reply.stream_route) || "unknown",
           leaseId: reply && reply.lease_id ? reply.lease_id : null,
           streamId: req.stream_id || "",
           mediaId: req.media_id,
@@ -2083,6 +2373,7 @@
           isFallback: !!opts.isFallback
         }).then(function () {
           if (gen !== state.playGen || viewer !== brain.viewer) return;
+          clearRecoveryHold();
           state.automaticGen = null;
           loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, playbackId, opts.partId);
           pushWsDeviceState();
@@ -2093,16 +2384,35 @@
         });
       })
       .catch(function (err) {
+        if (opts.recoveryHold) opts.recoveryHold.resuming = false;
         if (!stillWanted()) return;
+        if (err && err.code === "SUPERSEDED") {
+          clearRecoveryHold();
+          state.fallbackQueue = [];
+          if (state.player && state.player.active) state.player.setYielded(true);
+          showToast("Playback moved to another device");
+          return;
+        }
         // A settings change can invalidate even a learning-only offer.
         // Never spend a grab on a different source from that stale list.
         if (err && err.code === "PIN_CONFLICT") {
+          clearRecoveryHold();
           state.fallbackQueue = [];
           state.resolvedSources = null;
           settleFailedPlay(state.player, null);
           showToast("This choice has changed. Open Sources again.");
           return;
         }
+        if (opts.isRecovery && err && (!err.status || err.code === "BRAIN_NO_INTERNET")) {
+          var recLayer = state.lanUp === false ? "A" : (err.code === "BRAIN_NO_INTERNET" ? "C" : "B");
+          enterRecoveryHold(recLayer, {
+            pos: opts.startSecs || 0,
+            playbackId: opts.expectedPlaybackId || "",
+            sinceMs: opts.sinceMs
+          });
+          return;
+        }
+        if (opts.recoveryHold && state.recoveryHold === opts.recoveryHold) clearRecoveryHold();
         if (cand && cand.season_pin) {
           failPinnedEpisode();
           return;
@@ -2126,6 +2436,18 @@
     if (contentBlocked(err)) {
       state.fallbackQueue = [];
       showToast(settleFailedPlay(state.player, err));
+      return;
+    }
+    if (code === "BRAIN_NO_INTERNET") {
+      // Keep local/adapter backups only; never burn online backups during a WAN outage.
+      state.fallbackQueue = (state.fallbackQueue || []).filter(isLocalCandidate);
+      if (tryNextFallback(pos)) return;
+      showToast(settleFailedPlay(state.player, err));
+      return;
+    }
+    if (err && (err.networkError || err.timeout) && !err.status && !code) {
+      // Brain itself is unreachable: do not drain remaining backups.
+      showToast(settleFailedPlay(state.player, { serverMessage: "Can\u2019t reach Velvet Brain. Check that it\u2019s awake." }));
       return;
     }
     if (cand && state.fallbackQueue && state.fallbackQueue.length) {
@@ -4763,7 +5085,9 @@
       if (kc === 19) {
         ev.preventDefault();
         if (rep) return;
-        if (state.player && state.player.active) state.player.pause();
+        if (state.player && state.player.active) {
+          if (!pauseRecoveryHold()) state.player.pause();
+        }
         else state.core.dpad(DA.play_pause, false);
         requestFrame();
         return;
@@ -4997,7 +5321,7 @@
         if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = 0; }
         if (state.lowRateTimer) { clearTimeout(state.lowRateTimer); state.lowRateTimer = 0; }
         if (state.player && state.player.active) {
-          state.player.pause();
+          if (!pauseRecoveryHold()) state.player.pause();
           state.player._reportProgress(false, false, true);
         }
         stopDetailTrailer();
@@ -5543,7 +5867,7 @@
     } else if (kind === "playback_control") {
       var act = ev.action || "";
       if (act === "play") playOrReclaim(false);
-      else if (act === "pause") state.player.pause();
+      else if (act === "pause") { if (!pauseRecoveryHold()) state.player.pause(); }
       else if (act === "toggle") playOrReclaim(true);
       else if (act === "stop") executeCommand({ cmd: "stop" });
       else if (act === "seek") {
@@ -5587,6 +5911,12 @@
         saved: ev.saved
       });
       syncRadar();
+    } else if (kind === "brain_connectivity") {
+      // Strictly never interrupt buffered playback, local movies, or browsing:
+      // only wake an active held online playback when WAN returns.
+      if (ev.wan_online === true && state.recoveryHold && state.recoveryHold.layer === "C") {
+        runRecoveryCheck(state.recoveryHold);
+      }
     } else if (kind === "playhead_moved") {
       var myId = state.deviceProfile ? state.deviceProfile.device_id : "";
       var player = state.player;
@@ -5596,6 +5926,7 @@
         player.setYielded(false);
         player.playheadEpoch = ev.epoch || player.playheadEpoch;
       } else if (shouldYieldPlayhead(ev, myId, player)) {
+        clearRecoveryHold();
         player.playheadEpoch = ev.epoch || player.playheadEpoch;
         player.setYielded(true);
         if (typeof ev.position_secs === "number" && isFinite(ev.position_secs) && ev.position_secs >= 0) {
@@ -5708,7 +6039,7 @@
           requestFrame();
         },
         onPlaybackError: function (info) {
-          return tryNextFallback(info ? info.pos : 0);
+          return diagnoseAndHandlePlaybackError(info);
         },
         onEnded: function () {
           if (state.playbackQueueCtx) {
@@ -5725,8 +6056,13 @@
       if (root.VelvetLuna && root.VelvetLuna.subscribeNetwork) {
         root.VelvetLuna.subscribeNetwork(function (net) {
           if (net && net.ipAddress && state.hwMeta) state.hwMeta.ipAddress = net.ipAddress;
-          if (net && net.online && brain.baseUrl && !brain.connected) {
+          var lan = net && typeof net.lanUp === "boolean" ? net.lanUp : !!(net && net.online);
+          state.lanUp = lan;
+          if (lan && brain.baseUrl && !brain.connected && !state.recoveryHold) {
             connectBrain(brain.baseUrl);
+          }
+          if (lan && state.recoveryHold && state.recoveryHold.layer === "A") {
+            runRecoveryCheck(state.recoveryHold);
           }
         });
       }

@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use axum::body::{Body, Bytes};
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use axum::extract::{
     ConnectInfo, Path as AxumPath, Query, RawQuery, Request, State, WebSocketUpgrade as WsUpgrade,
 };
@@ -133,7 +133,15 @@ fn compression() -> CompressionLayer<impl Predicate> {
 
 /// Server-side WebSocket keepalive: NAT/Wi-Fi idle timeouts never silently
 /// drop an idle remote or TV connection.
-const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
+const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+/// Drop a silent half-open WebSocket when no inbound frame (including Pong)
+/// arrives within this window while reading.
+const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+/// Maximum wait for an incumbent Open-LAN TV socket to answer a liveness Ping
+/// before a reconnecting socket may replace it.
+const WS_OWNER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+/// Cap close-frame flush so dead half-open peers cannot stall teardown.
+const WS_CLOSE_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub fn create_router(state: Arc<BrainState>) -> Router {
     let cors_state = state.clone();
@@ -662,7 +670,20 @@ pub(crate) fn peer_ip(connect: Option<&Extension<ConnectInfo<SocketAddr>>>) -> O
     connect.map(|Extension(ConnectInfo(addr))| addr.ip())
 }
 
-async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
+#[derive(Deserialize, Default)]
+struct HealthQuery {
+    #[serde(default)]
+    check_wan: Option<u8>,
+}
+
+async fn health(
+    State(state): State<Arc<BrainState>>,
+    Query(query): Query<HealthQuery>,
+) -> impl IntoResponse {
+    if query.check_wan == Some(1) {
+        // Coalesced + 4s-cached probe: never forces serialized 2s+2s waits across concurrent TVs.
+        let _ = state.wan.confirm_offline().await;
+    }
     let plugins = state.plugins.loaded_plugins();
     Json(json!({
         "status": "ok",
@@ -675,6 +696,87 @@ async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
         // Public route: a count only, never addon names, hosts, or URLs.
         "custom_addon_count": state.plugins.active_addon_count(),
         "ranker": velvet_ranker::kernel_engine_name(),
+        "wan": state.wan.state().as_str(),
+    }))
+}
+
+fn is_lan_direct_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let h = host
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if h == "localhost"
+        || h == "::1"
+        || h.ends_with(".local")
+        || h.ends_with(".lan")
+        || h.ends_with(".home.arpa")
+        || h.ends_with(".internal")
+        || h.ends_with(".localhost")
+    {
+        return true;
+    }
+    if h.ends_with(".ts.net") || h.starts_with("fd7a:115c:a1e0:") {
+        return false;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    !h.contains('.') && !h.is_empty()
+}
+
+fn is_upstream_transport_api_error(err: &ApiError) -> bool {
+    let status = err.0;
+    if !matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        return false;
+    }
+    !matches!(
+        err.1.code.as_str(),
+        "MISSING_DEBRID_KEY"
+            | "ADDON_PLAYBACK_BUSY"
+            | "ADDON_ACCOUNT"
+            | "ADDON_BASE_URL_MISMATCH"
+            | "ADDON_STREAM_UNSUPPORTED"
+            | "ADDON_SOURCE_GONE"
+            | "BRAIN_NO_INTERNET"
+    )
+}
+
+fn brain_no_internet_error() -> ApiError {
+    coded_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "BRAIN_NO_INTERNET",
+        "Velvet Brain has no internet.",
+        Some("Check your router."),
+    )
+    .with_fields(json!({ "retry_after": 5 }))
+}
+
+fn playhead_superseded_error(owner_name: Option<String>) -> ApiError {
+    coded_error(
+        StatusCode::CONFLICT,
+        "SUPERSEDED",
+        "Playback moved to another device.",
+        None,
+    )
+    .with_fields(json!({
+        "reason": "superseded",
+        "owner_name": owner_name,
     }))
 }
 
@@ -1925,7 +2027,16 @@ async fn resolve_stream(
                 )
                 .await
             {
-                Ok(resp) => Ok(Json(resp).into_response()),
+                Ok(resp) => {
+                    if !prefetch
+                        && resp.candidates.is_empty()
+                        && state.wan.is_offline()
+                        && state.wan.recheck_offline().await
+                    {
+                        return Err(brain_no_internet_error());
+                    }
+                    Ok(Json(resp).into_response())
+                }
                 Err(err) if err.is::<crate::preflight::oracle::SpeculativeDebridDenied>() => {
                     Ok(StatusCode::NO_CONTENT.into_response())
                 }
@@ -2250,6 +2361,11 @@ struct StreamPlayRequest {
     /// Optional known Cluster byte offset for a mid-movie resume (from the client's cached SeekIndex).
     #[serde(default)]
     resume_byte_offset: Option<u64>,
+    /// Optional previous `playback_id` sent by an auto-recovering TV after a
+    /// network outage so Brain refuses with 409 `SUPERSEDED` instead of stealing
+    /// the playhead if another screen took over in the meantime.
+    #[serde(default)]
+    expected_playback_id: Option<String>,
 }
 
 /// Media kind implied by a media id (`movie:`, `anime:`, `al:`, `work:`, `series:`/`tv:`).
@@ -2851,6 +2967,31 @@ async fn play_stream(
                     .and_then(|u| u16::try_from(u).ok())
             });
             let claimed = request.device_id.clone();
+            let expected_playback_id = request.expected_playback_id.clone();
+            if let Some(expected) = expected_playback_id.as_deref() {
+                match crate::playhead::check_recovery_playhead(
+                    &state,
+                    &principal,
+                    media_id.as_deref(),
+                    season,
+                    episode,
+                    claimed.as_deref(),
+                    Some(expected),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(crate::playhead::AfterPlayError::Superseded { owner_name }) => {
+                        return Err(playhead_superseded_error(owner_name));
+                    }
+                    Err(crate::playhead::AfterPlayError::Db(_)) => {
+                        return Err(api_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "unable to verify playback ownership",
+                        ));
+                    }
+                }
+            }
             let outcome =
                 play_stream_inner(state.clone(), access, connect, headers, &principal, request)
                     .await?;
@@ -2873,7 +3014,33 @@ async fn play_stream(
                     crate::watch::SourceOrigin::Http { .. }
                     | crate::watch::SourceOrigin::Addon { .. } => None,
                 });
-            let playback_id = crate::playhead::after_play(
+            let stream_route = match outcome.source.as_ref().map(|s| &s.origin) {
+                Some(crate::watch::SourceOrigin::Local(_))
+                | Some(crate::watch::SourceOrigin::Adapter { .. }) => {
+                    velvet_proto::StreamRoute::Local
+                }
+                Some(crate::watch::SourceOrigin::Addon { .. }) => {
+                    velvet_proto::StreamRoute::BrainOnline
+                }
+                Some(crate::watch::SourceOrigin::Http { .. }) | None => {
+                    if body
+                        .get("lan_stream_url")
+                        .and_then(|v| v.as_str())
+                        .is_some()
+                    {
+                        velvet_proto::StreamRoute::BrainOnline
+                    } else if body
+                        .get("direct_url")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(is_lan_direct_url)
+                    {
+                        velvet_proto::StreamRoute::Local
+                    } else {
+                        velvet_proto::StreamRoute::DirectOnline
+                    }
+                }
+            };
+            let playback_id = match crate::playhead::after_play(
                 &state,
                 &principal,
                 crate::playhead::PlayStarted {
@@ -2883,21 +3050,30 @@ async fn play_stream(
                     claimed_device: claimed.as_deref(),
                     attempt_id,
                     source: outcome.source,
+                    expected_playback_id: expected_playback_id.as_deref(),
                 },
             )
             .await
-            .map_err(|_| {
-                api_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unable to register playback",
-                )
-            })?;
+            {
+                Ok(id) => id,
+                Err(crate::playhead::AfterPlayError::Superseded { owner_name }) => {
+                    return Err(playhead_superseded_error(owner_name));
+                }
+                Err(crate::playhead::AfterPlayError::Db(err)) => {
+                    tracing::warn!("playhead registration failed: {err:#}");
+                    return Err(api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unable to register playback",
+                    ));
+                }
+            };
             // A report about this playback can end the relayed play behind it, as
             // it can release a debrid lease.
             if let Some(lease) = addon_lease {
                 lease.commit(&playback_id);
             }
             body["playback_id"] = json!(playback_id);
+            body["stream_route"] = json!(stream_route);
             // Bind only the Brain-minted LAN capability, using the same identity as
             // the playhead lease (including plays without a preflight attempt).
             if let Some(url) = body.get("lan_stream_url").and_then(|v| v.as_str())
@@ -2951,6 +3127,9 @@ async fn play_stream_inner(
         .await?;
     request.season_intent = season_play::begin(&state, &request, device_id.as_deref()).await?;
     if let Some(confirm) = &request.confirm_pre_resolved {
+        if state.wan.is_offline() && state.wan.recheck_offline().await {
+            return Err(brain_no_internet_error());
+        }
         use crate::pins::{StageCaller, conflict, normalize_hash};
         let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
         let caller = StageCaller::new(&state, principal, lan, peer, device_id.as_deref())
@@ -3105,6 +3284,37 @@ async fn play_stream_inner(
             addon_lease: None,
         });
     }
+    // Recognize LAN direct_url plays before online WAN gating so local HTTP/LAN servers
+    // keep working during an ISP outage and receive `stream_route: "local"`.
+    let has_info_hash = request
+        .info_hash
+        .as_deref()
+        .or_else(|| candidate.as_ref().and_then(|c| c.info_hash.as_deref()))
+        .is_some_and(|h| !h.trim().is_empty());
+    let candidate_direct_url = request
+        .direct_url
+        .as_ref()
+        .or_else(|| candidate.as_ref().and_then(|c| c.direct_url.as_ref()));
+    if !has_info_hash
+        && let Some(direct_url) = candidate_direct_url
+        && is_lan_direct_url(direct_url)
+    {
+        return Ok(PlayOutcome {
+            body: json!({
+                "direct_url": direct_url,
+                "filename": candidate.as_ref().and_then(|c| c.filename.clone()),
+                "size_bytes": candidate.as_ref().map(|c| c.size_bytes),
+                "headers": [],
+            }),
+            source: None,
+            addon_lease: None,
+        });
+    }
+    // Online-only sources (addons, debrid, public URLs) require WAN connectivity.
+    // Local libraries, LAN adapters, and LAN direct URLs already returned above.
+    if state.wan.is_offline() && state.wan.recheck_offline().await {
+        return Err(brain_no_internet_error());
+    }
     // Ticketed addon streams carry only an id. The plugin host resolves
     // the link to a public file or a relay held for this play.
     let ticketed = candidate
@@ -3120,12 +3330,17 @@ async fn play_stream_inner(
             .as_ref()
             .is_none_or(|c| c.info_hash.is_none() && c.direct_url.is_none())
     {
-        let playback = match state
-            .plugins
-            .resolve_playback(stream_id)
-            .await
-            .map_err(|err| playback_error(err.for_remote()))?
-        {
+        let playback = match state.plugins.resolve_playback(stream_id).await {
+            Ok(pb) => pb,
+            Err(err) => {
+                let mapped = playback_error(err.for_remote());
+                if is_upstream_transport_api_error(&mapped) && state.wan.confirm_offline().await {
+                    return Err(brain_no_internet_error());
+                }
+                return Err(mapped);
+            }
+        };
+        let playback = match playback {
             velvet_plugins::AddonPlayback::Direct(playback) => playback,
             // A stream the addon serves itself: the brain relays it.
             velvet_plugins::AddonPlayback::Relay(relay, hold) => {
@@ -3268,7 +3483,15 @@ async fn play_stream_inner(
         .and_then(|intent| intent.hit())
         .cloned()
     {
-        let (resolved, cleanup) = season_play::exact(&state, &hit, origin).await?;
+        let (resolved, cleanup) = match season_play::exact(&state, &hit, origin).await {
+            Ok(v) => v,
+            Err(err) => {
+                if is_upstream_transport_api_error(&err) && state.wan.confirm_offline().await {
+                    return Err(brain_no_internet_error());
+                }
+                return Err(err);
+            }
+        };
         let played = finish_debrid_play(
             state,
             headers,
@@ -3292,7 +3515,7 @@ async fn play_stream_inner(
     }
     let mut selection = season_play::selection(&request, device_id.as_deref());
     selection.episode = req_episode;
-    let (resolved, _) = Box::pin(resolve_debrid_choice(
+    let (resolved, _) = match Box::pin(resolve_debrid_choice(
         &state,
         selection,
         request.season_intent.as_ref(),
@@ -3301,7 +3524,16 @@ async fn play_stream_inner(
         None,
         request.cut.as_deref().is_none_or(|cut| cut == "default"),
     ))
-    .await?;
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            if is_upstream_transport_api_error(&err) && state.wan.confirm_offline().await {
+                return Err(brain_no_internet_error());
+            }
+            return Err(err);
+        }
+    };
     finish_debrid_play(
         state,
         headers,
@@ -4462,6 +4694,13 @@ async fn playback_outcome(
             ));
         }
     };
+    if kind == velvet_db::PlaybackOutcomeKind::NetworkError && state.wan.is_offline() {
+        return Ok(Json(json!({
+            "ok": true,
+            "recorded": false,
+            "reason": "wan_offline",
+        })));
+    }
     if kind == velvet_db::PlaybackOutcomeKind::DecoderError
         && let Some(key) = adapter.as_ref()
     {
@@ -5017,88 +5256,223 @@ async fn remote_socket(
     access: ClientAccess,
     lan_peer: Option<IpAddr>,
 ) {
-    let Some((connection_id, mut outgoing)) = state.hub.connect() else {
+    let Some((connection_id, mut outgoing, ctl)) = state.hub.connect_socket() else {
         return;
     };
-    // A (re)connecting Phone Remote syncs household Lights out right away;
-    // device-bound TVs receive it when they register their device.
-    if !matches!(access, ClientAccess::Enrolled(EnrolledRole::Tv(_))) {
-        match crate::household::load(&state).await {
-            Ok(prefs) => state.hub.send_household_prefs(connection_id, &prefs),
-            Err(err) => {
-                tracing::debug!(error = %err, "household prefs unavailable for a new remote client")
+    let mut ws_sever = state.hub.sever_rx();
+    let run = async {
+        // A (re)connecting Phone Remote syncs household Lights out right away;
+        // device-bound TVs receive it when they register their device.
+        if !matches!(access, ClientAccess::Enrolled(EnrolledRole::Tv(_))) {
+            match crate::household::load(&state).await {
+                Ok(prefs) => state.hub.send_household_prefs(connection_id, &prefs),
+                Err(err) => {
+                    tracing::debug!(error = %err, "household prefs unavailable for a new remote client")
+                }
+            }
+            if let Ok(prefs) = crate::wrestling::load(&state).await {
+                state.hub.send_wrestling_prefs(connection_id, &prefs);
+            }
+            if let Ok(prefs) = crate::reception::load_prefs(&state).await {
+                state.hub.send_reception_prefs(connection_id, &prefs);
             }
         }
-        if let Ok(prefs) = crate::wrestling::load(&state).await {
-            state.hub.send_wrestling_prefs(connection_id, &prefs);
-        }
-        if let Ok(prefs) = crate::reception::load_prefs(&state).await {
-            state.hub.send_reception_prefs(connection_id, &prefs);
-        }
-    }
-    let (mut sender, mut receiver) = socket.split();
-    let writer = tokio::spawn(async move {
-        let mut keepalive = tokio::time::interval_at(
-            tokio::time::Instant::now() + WS_PING_INTERVAL,
-            WS_PING_INTERVAL,
-        );
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                next = outgoing.recv() => match next {
-                    Some(text) => {
-                        if sender.send(Message::Text(text.into())).await.is_err() {
+        let (mut sender, mut receiver) = socket.split();
+
+        let writer_ctl = Arc::clone(&ctl);
+        let writer = async move {
+            let mut end_rx = writer_ctl.subscribe_end();
+            let mut keepalive = tokio::time::interval_at(
+                tokio::time::Instant::now() + WS_PING_INTERVAL,
+                WS_PING_INTERVAL,
+            );
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let outbound = tokio::select! {
+                    biased;
+                    _ = end_rx.wait_for(|e| e.is_some()) => break,
+                    _ = writer_ctl.notified_probe() => {
+                        Message::Ping(Bytes::from_static(b"velvet-probe"))
+                    }
+                    next = outgoing.recv() => match next {
+                        Some(text) => Message::Text(text.into()),
+                        None => {
+                            writer_ctl.request_end(crate::remote::WsEnd::WriterGone);
                             break;
                         }
-                    }
-                    None => break,
-                },
-                _ = keepalive.tick() => {
-                    if sender.send(Message::Ping(Bytes::new())).await.is_err() {
+                    },
+                    _ = keepalive.tick() => Message::Ping(Bytes::new()),
+                };
+                tokio::select! {
+                    biased;
+                    _ = end_rx.wait_for(|e| e.is_some()) => break,
+                    res = sender.send(outbound) => if res.is_err() {
+                        writer_ctl.request_end(crate::remote::WsEnd::WriterGone);
                         break;
                     }
                 }
             }
-        }
-    });
+            if let Some((code, reason)) = writer_ctl
+                .end_reason()
+                .and_then(crate::remote::WsEnd::close_frame_parts)
+            {
+                let frame = CloseFrame {
+                    code,
+                    reason: Utf8Bytes::from_static(reason),
+                };
+                let _ = tokio::time::timeout(
+                    WS_CLOSE_FLUSH_TIMEOUT,
+                    sender.send(Message::Close(Some(frame))),
+                )
+                .await;
+            }
+        };
 
-    let mut ws_sever = state.hub.sever_rx();
-    tokio::select! {
-        _ = ws_sever.wait_for(|&cut| cut) => {}
-        _ = async {
-            while let Some(message) = receiver.next().await {
-                match message {
-                    Ok(Message::Text(text)) => {
+        let reader_ctl = Arc::clone(&ctl);
+        let reader_state = Arc::clone(&state);
+        let reader_access = access.clone();
+        let reader = async move {
+            let mut end_rx = reader_ctl.subscribe_end();
+            let mut last_inbound = tokio::time::Instant::now();
+            loop {
+                let deadline = last_inbound + WS_IDLE_TIMEOUT;
+                let frame = tokio::select! {
+                    biased;
+                    _ = end_rx.wait_for(|e| e.is_some()) => break,
+                    res = tokio::time::timeout_at(deadline, receiver.next()) => match res {
+                        Ok(Some(Ok(msg))) => msg,
+                        Ok(Some(Err(_))) | Ok(None) => {
+                            reader_ctl.request_end(crate::remote::WsEnd::PeerClosed);
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::debug!(%connection_id, "closing silent remote WebSocket");
+                            reader_ctl.request_end(crate::remote::WsEnd::Silent);
+                            break;
+                        }
+                    },
+                };
+                last_inbound = tokio::time::Instant::now();
+                reader_ctl.note_inbound();
+                match frame {
+                    Message::Text(text) => {
                         match serde_json::from_str::<RemoteEvent>(&text) {
                             Ok(RemoteEvent::RegisterDevice { profile }) => {
-                                if state
-                                    .register_device(profile, Some(connection_id), &access)
+                                let outcome = match reader_state
+                                    .register_device(
+                                        profile.clone(),
+                                        Some(connection_id),
+                                        &reader_access,
+                                    )
                                     .await
-                                    .is_err()
                                 {
-                                    tracing::warn!("could not register WebSocket device");
+                                    Ok(DeviceRegistration::Unavailable)
+                                        if matches!(reader_access, ClientAccess::OpenLan) =>
+                                    {
+                                        // Open-LAN collision: challenge the incumbent outside
+                                        // pairing/update locks so a live TV keeps ownership
+                                        // while a half-open ghost is replaced cleanly.
+                                        if let Some((owner_id, _)) =
+                                            reader_state.hub.device_owner(&profile.device_id)
+                                            && owner_id != connection_id
+                                            && reader_state
+                                                .hub
+                                                .probe_owner_silent(
+                                                    &profile.device_id,
+                                                    owner_id,
+                                                    WS_OWNER_PROBE_TIMEOUT,
+                                                )
+                                                .await
+                                        {
+                                            reader_state
+                                                .register_device_with_mode(
+                                                    profile,
+                                                    Some(connection_id),
+                                                    &reader_access,
+                                                    crate::remote::DeviceReplaceMode::ReplaceOwner(
+                                                        owner_id,
+                                                    ),
+                                                )
+                                                .await
+                                        } else {
+                                            Ok(DeviceRegistration::Unavailable)
+                                        }
+                                    }
+                                    other => other,
+                                };
+                                match outcome {
+                                    Ok(DeviceRegistration::Registered(_)) => {}
+                                    Ok(DeviceRegistration::Unavailable) => {
+                                        tracing::warn!(
+                                            %connection_id,
+                                            "rejecting WebSocket device registration (unavailable)"
+                                        );
+                                        reader_ctl.request_end(crate::remote::WsEnd::Unavailable);
+                                        break;
+                                    }
+                                    Ok(DeviceRegistration::NotOwner) => {
+                                        // Phone remotes remain usable for routing commands;
+                                        // only TV or Open-LAN impersonation closes with 1008.
+                                        if !matches!(
+                                            reader_access,
+                                            ClientAccess::Enrolled(EnrolledRole::Remote)
+                                        ) {
+                                            tracing::warn!(
+                                                %connection_id,
+                                                "rejecting unauthorized WebSocket device registration"
+                                            );
+                                            reader_ctl.request_end(crate::remote::WsEnd::NotOwner);
+                                            break;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "could not register WebSocket device");
+                                        reader_ctl.request_end(crate::remote::WsEnd::Unavailable);
+                                        break;
+                                    }
                                 }
                             }
                             // The hub accepts state only from the connection that registered the ID.
-                            Ok(event @ (RemoteEvent::DeviceState { .. } | RemoteEvent::DeviceList { .. } | RemoteEvent::PlaybackFailed { .. })) => {
-                                state.handle_remote_event(connection_id, event, lan_peer).await;
+                            Ok(
+                                event @ (RemoteEvent::DeviceState { .. }
+                                | RemoteEvent::DeviceList { .. }
+                                | RemoteEvent::PlaybackFailed { .. }),
+                            ) => {
+                                reader_state
+                                    .handle_remote_event(connection_id, event, lan_peer)
+                                    .await;
                             }
                             // Device-bound TV bearers may not drive other devices.
-                            Ok(event) if !matches!(access, ClientAccess::Enrolled(EnrolledRole::Tv(_))) => {
-                                state.handle_remote_event(connection_id, event, lan_peer).await;
+                            Ok(event)
+                                if !matches!(
+                                    reader_access,
+                                    ClientAccess::Enrolled(EnrolledRole::Tv(_))
+                                ) =>
+                            {
+                                reader_state
+                                    .handle_remote_event(connection_id, event, lan_peer)
+                                    .await;
                             }
                             _ => {}
                         }
                     }
-                    Ok(Message::Close(_)) => break,
-                    Ok(_) => {}
-                    Err(_) => break,
+                    Message::Close(_) => {
+                        reader_ctl.request_end(crate::remote::WsEnd::PeerClosed);
+                        break;
+                    }
+                    _ => {}
                 }
             }
-        } => {}
+        };
+
+        tokio::join!(writer, reader);
+    };
+
+    tokio::select! {
+        _ = ws_sever.wait_for(|&cut| cut) => {}
+        _ = run => {}
     }
     state.hub.disconnect(connection_id);
-    writer.abort();
 }
 
 async fn remote_index(State(state): State<Arc<BrainState>>, headers: HeaderMap) -> Response {
@@ -9743,6 +10117,334 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn enrolled_tv_reconnect_atomically_replaces_stale_socket_without_offline_flicker() {
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::{Message as WsMessage, client::IntoClientRequest};
+
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+        let tv_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let enrolled: serde_json::Value = client
+            .post(format!("{base}/api/v1/pairing/exchange"))
+            .json(&json!({"code": tv_code, "role": "tv", "device_id": "tv-takeover"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tv_token = enrolled["token"].as_str().unwrap();
+
+        let ws_url = base.replacen("http", "ws", 1) + "/ws/remote";
+        let connect_tv = || {
+            let mut req = ws_url.as_str().into_client_request().unwrap();
+            req.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {tv_token}").parse().unwrap(),
+            );
+            connect_async(req)
+        };
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-takeover");
+        let reg_msg = WsMessage::Text(
+            serde_json::to_string(&RemoteEvent::RegisterDevice {
+                profile: profile.clone(),
+            })
+            .unwrap()
+            .into(),
+        );
+
+        let (mut tv_old, _) = connect_tv().await.unwrap();
+        tv_old.send(reg_msg.clone()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(Ok(WsMessage::Text(m))) = tv_old.next().await {
+                if m.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("first TV socket never came online");
+        })
+        .await
+        .unwrap();
+
+        // Reconnect while the old socket is still open (simulating half-open blackout).
+        let (mut tv_new, _) = connect_tv().await.unwrap();
+        tv_new.send(reg_msg).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(Ok(WsMessage::Text(m))) = tv_new.next().await {
+                if m.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("replacement TV socket never came online");
+        })
+        .await
+        .unwrap();
+
+        // Old socket must be closed with 4001 (replaced) while the device stays online.
+        let old_close = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(item) = tv_old.next().await {
+                if let Ok(WsMessage::Close(frame)) = item {
+                    return frame.map(|f| u16::from(f.code));
+                }
+            }
+            None
+        })
+        .await
+        .unwrap();
+        assert_eq!(old_close, Some(4001));
+        assert!(state.hub.device("tv-takeover").unwrap().online);
+
+        // Dropping the old socket must not flip the new socket offline.
+        drop(tv_old);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(state.hub.device("tv-takeover").unwrap().online);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn open_lan_live_owner_protected_and_silent_ghost_replaced() {
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let (base, state, dir) = test_server_with(|c| c.require_auth = false).await;
+        let ws_url = base.replacen("http", "ws", 1) + "/ws/remote";
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-open");
+        let reg_msg = WsMessage::Text(
+            serde_json::to_string(&RemoteEvent::RegisterDevice {
+                profile: profile.clone(),
+            })
+            .unwrap()
+            .into(),
+        );
+
+        // 1. Live owner that actively reads (and auto-pongs) keeps ownership; challenger gets 1013.
+        let (mut live_owner, _) = connect_async(&ws_url).await.unwrap();
+        live_owner.send(reg_msg.clone()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(Ok(WsMessage::Text(m))) = live_owner.next().await {
+                if m.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("live owner did not register");
+        })
+        .await
+        .unwrap();
+
+        let owner_pump = tokio::spawn(async move {
+            while let Some(Ok(msg)) = live_owner.next().await {
+                if let WsMessage::Ping(payload) = msg {
+                    let _ = live_owner.send(WsMessage::Pong(payload)).await;
+                }
+            }
+        });
+
+        let (mut challenger, _) = connect_async(&ws_url).await.unwrap();
+        challenger.send(reg_msg.clone()).await.unwrap();
+        let close_code = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(item) = challenger.next().await {
+                if let Ok(WsMessage::Close(frame)) = item {
+                    return frame.map(|f| u16::from(f.code));
+                }
+            }
+            None
+        })
+        .await
+        .unwrap();
+        assert_eq!(close_code, Some(1013));
+        assert!(state.hub.device("tv-open").unwrap().online);
+        owner_pump.abort();
+
+        // 2. Silent half-open ghost (never reads / never pongs) is evicted after the probe window.
+        let (ghost_base, ghost_state, ghost_dir) =
+            test_server_with(|c| c.require_auth = false).await;
+        let ghost_ws_url = ghost_base.replacen("http", "ws", 1) + "/ws/remote";
+        let (mut ghost, _) = connect_async(&ghost_ws_url).await.unwrap();
+        ghost.send(reg_msg.clone()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while let Some(Ok(WsMessage::Text(m))) = ghost.next().await {
+                if m.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("ghost owner did not register");
+        })
+        .await
+        .unwrap();
+
+        // Leave `ghost` unpolled so it never replies to the server's liveness Ping.
+        let (mut reconnector, _) = connect_async(&ghost_ws_url).await.unwrap();
+        reconnector.send(reg_msg).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            while let Some(Ok(WsMessage::Text(m))) = reconnector.next().await {
+                if m.contains("\"online\":true") {
+                    return;
+                }
+            }
+            panic!("reconnector did not take over silent ghost");
+        })
+        .await
+        .unwrap();
+        assert!(ghost_state.hub.device("tv-open").unwrap().online);
+        drop(ghost);
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(ghost_dir);
+    }
+
+    #[tokio::test]
+    async fn recovery_play_returns_409_superseded_when_another_device_took_over() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = false).await;
+        let client = reqwest::Client::new();
+
+        let (tv_conn, _tv_rx) = state.hub.connect().unwrap();
+        assert!(
+            state
+                .hub
+                .register_device(tv_conn, DeviceProfile::fire_tv_aftdct31("tv-a"))
+        );
+
+        let phone_principal = crate::playhead::Principal {
+            id: "phone:iphone".into(),
+            tv: None,
+            peer: Some("127.0.0.1".parse().unwrap()),
+            name: "iPhone".into(),
+        };
+        let _phone_pid = crate::playhead::after_play(
+            &state,
+            &phone_principal,
+            crate::playhead::PlayStarted {
+                media_id: Some("movie:13398"),
+                season: None,
+                episode: None,
+                claimed_device: None,
+                attempt_id: None,
+                source: None,
+                expected_playback_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // TV tries to auto-recover its older playback_id after an outage:
+        // Brain must refuse with 409 SUPERSEDED before resolving anything.
+        let resp = client
+            .post(format!("{base}/api/v1/streams/play"))
+            .json(&json!({
+                "media_id": "movie:13398",
+                "device_id": "tv-a",
+                "expected_playback_id": "old-tv-playback-id",
+                "direct_url": "http://127.0.0.1:1/unused.mkv",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "SUPERSEDED");
+        assert_eq!(body["reason"], "superseded");
+        assert_eq!(body["owner_name"], "iPhone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wan_offline_gates_online_play_and_exposes_health_state() {
+        struct AlwaysOfflineProbe;
+        impl crate::wan::WanProbe for AlwaysOfflineProbe {
+            fn reach(
+                &self,
+                _target: &'static str,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+                Box::pin(async { false })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-brain-wan-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::config::BrainConfig {
+            data_dir: dir.clone(),
+            require_auth: false,
+            ..Default::default()
+        };
+        let state = Arc::new(
+            BrainState::new(cfg, velvet_plugins::SecretConfig::default())
+                .await
+                .unwrap()
+                .with_wan_probe(Arc::new(AlwaysOfflineProbe)),
+        );
+        state.initialize().await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = create_router(state.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Cold-start detection from WanState::Unknown via diagnostic /health?check_wan=1
+        // without manually priming state.wan.confirm_offline().
+        assert_eq!(state.wan.state(), crate::wan::WanState::Unknown);
+        let health: serde_json::Value = client
+            .get(format!("{base}/health?check_wan=1"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["wan"], "offline");
+
+        // LAN direct URLs stay playable during a WAN outage and carry stream_route: "local".
+        let lan_resp = client
+            .post(format!("{base}/api/v1/streams/play"))
+            .json(&json!({
+                "media_id": "movie:13398",
+                "direct_url": "http://192.168.1.50:8096/video.mkv",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lan_resp.status(), StatusCode::OK);
+        let lan_body: serde_json::Value = lan_resp.json().await.unwrap();
+        assert_eq!(lan_body["stream_route"], "local");
+
+        // Online direct URLs are gated with 503 BRAIN_NO_INTERNET.
+        let play_resp = client
+            .post(format!("{base}/api/v1/streams/play"))
+            .json(&json!({
+                "media_id": "movie:13398",
+                "direct_url": "https://example.invalid/video.mkv",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(play_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            play_resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let body: serde_json::Value = play_resp.json().await.unwrap();
+        assert_eq!(body["code"], "BRAIN_NO_INTERNET");
+        assert_eq!(body["retry_after"], 5);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn remote_static_rejects_symlinks_outside_root() {
@@ -11550,6 +12252,7 @@ mod tests {
                             .register_attempt_for(&hash, 0, "AFTDCT31", None),
                     ),
                     source: None,
+                    expected_playback_id: None,
                 },
             )
         };
