@@ -767,7 +767,8 @@ mod tests {
         }
         assert_eq!(preview.source_origin, "https://manager.example.com");
         assert_eq!(preview.items.len(), 5);
-        assert!(!preview.items[0].importable); // Cinemeta catalog-only
+        assert!(preview.items[0].importable); // Cinemeta catalog-only is supported
+        assert!(preview.items[0].has_catalogs);
         assert!(preview.items[1].importable); // AIOStreams (name scrubbed to origin host)
         assert_eq!(preview.items[1].name, "aio.example.com");
         assert!(preview.items[2].importable); // OpenSubtitles Pro
@@ -890,6 +891,7 @@ mod tests {
                     name: Some("AIO".into()),
                     timeout_ms: None,
                     create_only: true,
+                    catalogs: None,
                 },
                 true,
             )

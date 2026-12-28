@@ -11859,6 +11859,7 @@
             head.append(element("span", "slot-name addon-name", item.name));
             if (item.has_streams) head.append(element("span", "slot-tag", "Streams"));
             if (item.has_subtitles) head.append(element("span", "slot-tag", "Subtitles"));
+            if (item.has_catalogs) head.append(element("span", "slot-tag", "Catalogs"));
             if (!item.enabled) head.append(element("span", "slot-tag", "Disabled"));
             body.append(head);
             if (item.origin) body.append(element("span", "slot-desc addon-origin", item.origin));
@@ -12159,6 +12160,30 @@
       );
     }
 
+    if (Array.isArray(addon.catalogs) && addon.catalogs.length) {
+      const picks = element("fieldset", "addon-catalogs");
+      picks.append(element("legend", "slot-desc", "Catalogs on Lists"));
+      for (const catalog of addon.catalogs) {
+        const row = element("label", "profile-library-item");
+        const box = element("input", "source-checkbox");
+        box.type = "checkbox";
+        box.checked = Boolean(catalog.enabled);
+        box.disabled = Boolean(managed || ui.busy);
+        box.dataset.action = `catalog:${catalog.key}`;
+        box.addEventListener("change", () => {
+          haptic(6);
+          const keys = addon.catalogs
+            .filter((c) => (c.key === catalog.key ? box.checked : c.enabled))
+            .map((c) => c.key);
+          saveAddonCatalogs(addon, keys);
+        });
+        const section = { movies: "Movies", tv: "TV", anime: "Anime" }[catalog.section] || catalog.section;
+        row.append(box, element("span", "", catalog.name), element("span", "profile-library-meta", section));
+        picks.append(row);
+      }
+      card.append(picks);
+    }
+
     const actions = element("div", "action-row");
     const verifyBtn = element("button", "btn-secondary btn-compact");
     verifyBtn.type = "button";
@@ -12212,6 +12237,27 @@
     const fb = buildFeedbackNode(ui.feedback, `addon-${addon.id}`);
     if (fb) card.append(fb);
     restoreAddonFocus(card, ui);
+  }
+
+  async function saveAddonCatalogs(addon, keys) {
+    const ui = getAddonUi(addon.id);
+    if (ui.busy) return;
+    ui.busy = "catalogs";
+    ui.feedback = null;
+    rerenderAddonCard(addon.id);
+    try {
+      await apiJson("/api/v1/setup/addons", {
+        method: "POST",
+        body: { id: addon.id, catalogs: keys, validate: false },
+        timeoutMs: 15000,
+      });
+      await loadAddons();
+    } catch (err) {
+      ui.feedback = { state: "error", message: err?.message || "Could not save catalog choices." };
+    } finally {
+      ui.busy = null;
+      rerenderAddonCard(addon.id);
+    }
   }
 
   function rerenderAddonCard(id) {

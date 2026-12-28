@@ -18,6 +18,7 @@
 
 mod adapter_secrets;
 mod addon_caps;
+mod addon_catalogs;
 mod addon_subtitles;
 mod addons;
 mod artifact_cache;
@@ -56,6 +57,12 @@ use wasmtime::{
 pub use adapter_secrets::{
     AdapterSecret, DEFAULT_ADAPTER_TIMEOUT_MS, MAX_ADAPTER_TIMEOUT_MS, MAX_ADAPTERS,
     MIN_ADAPTER_TIMEOUT_MS, adapter_timeout_ms, is_reserved_adapter_id, valid_adapter_id,
+};
+pub use addon_caps::{CatalogDescriptor, MAX_ADDON_CATALOG_SELECTION};
+pub use addon_catalogs::{
+    ADDON_CATALOG_FEED_PREFIX, CATALOG_PAGE_SIZE, CatalogPage, KITSU_ONLY_PREFIX,
+    addon_catalog_feed_id, catalog_key, is_addon_catalog_feed, parse_addon_catalog_feed,
+    section_for_catalog_type, valid_catalog_key,
 };
 pub use addon_subtitles::{
     AddonSubtitle, AddonSubtitleSource, FetchedSubtitle, Validation, normalize_subtitle_lang,
@@ -2861,6 +2868,165 @@ impl PluginHost {
     /// Display-safe listing of every configured custom addon (never URLs).
     pub fn custom_addons(&self) -> Vec<AddonInfo> {
         self.inner.routes().addon_listing.to_vec()
+    }
+
+    /// Discovery shelves for configured Stremio catalog addons (group `list`).
+    ///
+    /// Uses cached manifest caps only. An addon whose caps are not cached is
+    /// skipped and its manifest is warmed in the background, so one slow or
+    /// offline addon never stalls discovery on a cold start. Addons that
+    /// explicitly turned every catalog off are not checked at all.
+    /// Feed ids are opaque (`addoncat:…`) and never carry the addon URL.
+    pub async fn addon_catalog_categories(&self) -> Vec<velvet_proto::DiscoveryCategory> {
+        let addons = self.inner.routes().addons.clone();
+        if addons.is_empty() {
+            return Vec::new();
+        }
+        let mut categories = Vec::new();
+        let mut tasks = Vec::with_capacity(addons.len());
+        for addon in addons.iter() {
+            if addon.catalogs.as_ref().is_some_and(Vec::is_empty) {
+                continue;
+            }
+            let transport = self.inner.addon_transports.for_scope(addon.scope);
+            let cache = self.inner.caps.clone();
+            let addon = addon.clone();
+            tasks.push(async move {
+                addon_caps::caps_for(&cache, &addon, &transport, addon_caps::Cold::Refresh)
+                    .await
+                    .map(|caps| (addon, caps))
+            });
+        }
+        for ready in futures::future::join_all(tasks).await.into_iter().flatten() {
+            let (addon, caps) = ready;
+            categories.extend(addon_catalogs::discovery_categories_for(&addon, &caps));
+        }
+        categories
+    }
+
+    /// Label and Velvet section for an addon-catalog feed id, when it maps to
+    /// a currently configured addon catalog.
+    pub async fn addon_catalog_feed_meta(&self, feed: &str) -> Option<(String, String)> {
+        let (resolved, caps) = self.resolve_addon_catalog(feed).await?;
+        addon_catalogs::discovery_categories_for(&resolved.addon, &caps)
+            .into_iter()
+            .find(|c| c.id == feed)
+            .map(|c| (c.label, c.section))
+    }
+
+    /// Fetch one page of a Stremio addon catalog feed.
+    ///
+    /// Returns `Ok(None)` when `feed` is not an addon-catalog id. An unknown
+    /// or no-longer-configured feed is `Err` so the HTTP layer can 400 it
+    /// like an unknown studio shelf. Upstream failures degrade to an empty
+    /// page so one flaky catalog never blanks discovery.
+    pub async fn fetch_addon_catalog_feed(
+        &self,
+        feed: &str,
+        page: u32,
+    ) -> Result<Option<addon_catalogs::CatalogPage>> {
+        if !addon_catalogs::is_addon_catalog_feed(feed) {
+            return Ok(None);
+        }
+        let Some((resolved, _)) = self.resolve_addon_catalog(feed).await else {
+            bail!("unknown addon catalog feed");
+        };
+        let transport = self.inner.addon_transports.for_scope(resolved.addon.scope);
+        match addon_catalogs::fetch_catalog_page(
+            transport.as_ref(),
+            &resolved.addon,
+            &resolved.catalog,
+            page,
+        )
+        .await
+        {
+            Ok(page) => Ok(Some(page)),
+            Err(err) => {
+                tracing::debug!(
+                    addon = %resolved.addon.id,
+                    catalog = %resolved.catalog.id,
+                    error = %err,
+                    "addon catalog fetch failed"
+                );
+                Ok(Some(addon_catalogs::CatalogPage::default()))
+            }
+        }
+    }
+
+    /// The configured, enabled catalog a feed id names, with its addon's caps.
+    async fn resolve_addon_catalog(
+        &self,
+        feed: &str,
+    ) -> Option<(
+        addon_catalogs::ResolvedAddonCatalog,
+        Arc<addon_caps::ManifestCaps>,
+    )> {
+        let (addon_id, type_, catalog_id) = addon_catalogs::parse_addon_catalog_feed(feed)?;
+        let addon = self
+            .inner
+            .routes()
+            .addons
+            .iter()
+            .find(|a| a.id == addon_id)?
+            .clone();
+        let transport = self.inner.addon_transports.for_scope(addon.scope);
+        let caps = addon_caps::caps_for(
+            &self.inner.caps,
+            &addon,
+            &transport,
+            addon_caps::Cold::Wait(addon_caps::cold_wait(addon.timeout)),
+        )
+        .await?;
+        let catalog = caps
+            .catalogs
+            .iter()
+            .find(|c| c.type_ == type_ && c.id == catalog_id)
+            .filter(|c| addon_catalogs::catalog_enabled(addon.catalogs.as_deref(), &caps, c))
+            .cloned()?;
+        Some((
+            addon_catalogs::ResolvedAddonCatalog { addon, catalog },
+            caps,
+        ))
+    }
+
+    /// Catalog shelves each configured addon advertises, with whether each is
+    /// shown under Lists, keyed by addon id. Uses cached manifests only and
+    /// warms missing ones in the background.
+    pub async fn addon_catalog_choices(
+        &self,
+    ) -> std::collections::HashMap<String, Vec<velvet_proto::AddonCatalogChoice>> {
+        let addons = self.inner.routes().addons.clone();
+        let mut tasks = Vec::with_capacity(addons.len());
+        for addon in addons.iter() {
+            let transport = self.inner.addon_transports.for_scope(addon.scope);
+            let cache = self.inner.caps.clone();
+            let addon = addon.clone();
+            tasks.push(async move {
+                let caps =
+                    addon_caps::caps_for(&cache, &addon, &transport, addon_caps::Cold::Refresh)
+                        .await?;
+                let selection = addon.catalogs.as_deref();
+                let choices = caps
+                    .catalogs
+                    .iter()
+                    .filter_map(|c| {
+                        let section = addon_catalogs::section_for_catalog_type(&c.type_)?;
+                        Some(velvet_proto::AddonCatalogChoice {
+                            key: addon_catalogs::catalog_key(&c.type_, &c.id),
+                            name: c.name.clone(),
+                            section: section.into(),
+                            enabled: addon_catalogs::catalog_enabled(selection, &caps, c),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Some((addon.id.clone(), choices))
+            });
+        }
+        futures::future::join_all(tasks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Probe every configured addon's manifest concurrently.

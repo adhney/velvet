@@ -111,11 +111,13 @@ async fn lens_get(state: &BrainState, query: String, headers: &HeaderMap) -> Res
 }
 
 /// The legacy `GET /api/v1/discovery` catalog: static (byte-identical) when no
-/// local libraries or enabled media-server adapters exist, except that the
-/// Studios / Networks shelves only ship when TMDb can actually serve them.
-/// When the viewer has permitted local/adapter libraries, dynamically includes
-/// `library` metadata (and backwards-compatible `library:*` list entries for
-/// pre-Library-section clients) with `Cache-Control: private, no-store`.
+/// local libraries, enabled media-server adapters, or enabled Stremio addon
+/// catalogs exist, except that the Studios / Networks shelves only ship when
+/// TMDb can actually serve them. When the viewer has permitted local/adapter
+/// libraries, dynamically includes `library` metadata (and backwards-compatible
+/// `library:*` list entries for pre-Library-section clients) with
+/// `Cache-Control: private, no-store`. Enabled Stremio addon catalogs are
+/// appended under the `list` group.
 async fn legacy_catalog(state: &BrainState, headers: &HeaderMap) -> Response {
     static CATALOGS: [OnceLock<Payload>; 2] = [const { OnceLock::new() }; 2];
     let shelves = crate::series::tmdb_serves_shelves(&state.plugins);
@@ -127,19 +129,34 @@ async fn legacy_catalog(state: &BrainState, headers: &HeaderMap) -> Response {
             })
             .json_response(headers)
     };
+    let addon_cats = state.plugins.addon_catalog_categories().await;
+    let with_addons = |mut catalog: velvet_proto::DiscoveryCatalog| {
+        catalog.categories.extend(addon_cats.iter().cloned());
+        match Payload::json(&catalog) {
+            Ok(payload) => payload.json_response(headers),
+            Err(_) => Json(catalog).into_response(),
+        }
+    };
     if !state.has_local_libraries() && !state.adapters.has_enabled_adapters() {
-        return static_reply();
+        if addon_cats.is_empty() {
+            return static_reply();
+        }
+        return with_addons(crate::series::served_discovery_catalog(shelves).clone());
     }
     let profile = match state.content_profile().await {
         Ok(p) => p,
         Err(err) => return err.into_response(),
     };
     let Some(summary) = crate::library::discovery_summary(state, &profile).await else {
-        return static_reply();
+        if addon_cats.is_empty() {
+            return static_reply();
+        }
+        return with_addons(crate::series::served_discovery_catalog(shelves).clone());
     };
     let base = crate::series::served_discovery_catalog(shelves);
     let mut categories = crate::library::legacy_list_categories(state, &profile, &summary);
     categories.extend(base.categories.iter().cloned());
+    categories.extend(addon_cats);
     let catalog = velvet_proto::DiscoveryCatalog {
         categories,
         library: Some(summary),

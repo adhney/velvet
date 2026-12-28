@@ -118,11 +118,25 @@ impl ResourceCaps {
     }
 }
 
+/// One Stremio catalog shelf from the manifest `catalogs` array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogDescriptor {
+    pub type_: String,
+    pub id: String,
+    pub name: String,
+    /// True when `extra` / `extraSupported` lists `skip` (pagination).
+    pub supports_skip: bool,
+}
+
 /// What a manifest offers. `None` means the resource is not offered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManifestCaps {
     pub(crate) stream: Option<ResourceCaps>,
     pub(crate) subtitles: Option<ResourceCaps>,
+    /// True when `resources` includes `catalog` and/or `catalogs` is non-empty.
+    pub(crate) offers_catalog: bool,
+    /// Bounded shelves from the manifest `catalogs` array.
+    pub(crate) catalogs: Vec<CatalogDescriptor>,
 }
 
 /// Whether an addon with `caps` (`None` = unknown: cold or failed) takes
@@ -309,12 +323,14 @@ pub(crate) struct WireRule {
 enum Resource {
     Stream,
     Subtitles,
+    Catalog,
 }
 
 fn resource(name: &str) -> Option<Resource> {
     match name {
         "stream" => Some(Resource::Stream),
         "subtitles" => Some(Resource::Subtitles),
+        "catalog" => Some(Resource::Catalog),
         _ => None,
     }
 }
@@ -376,21 +392,25 @@ impl<'de> Deserialize<'de> for WireEntry {
     }
 }
 
-/// The `stream` and `subtitles` entries of `resources`, before inheritance.
-/// `Some` once the resource appears (even with every clause past the cap).
+/// The `stream`, `subtitles`, and `catalog` entries of `resources`, before
+/// inheritance. `Some` once the resource appears (even with every clause
+/// past the cap).
 #[derive(Debug, Default)]
 pub(crate) struct WireResources {
     pub(crate) stream: Option<Vec<WireRule>>,
     pub(crate) subtitles: Option<Vec<WireRule>>,
+    pub(crate) catalog: Option<Vec<WireRule>>,
 }
 
 impl WireResources {
     /// Resolve inheritance: an entry's own `types` / `idPrefixes` win, absent
     /// ones take the top-level value; no `idPrefixes` anywhere is `Omitted`.
+    /// `catalogs` are attached by [`crate::addons::WireManifest::caps`].
     pub(crate) fn resolve(
         &self,
         top_types: Option<&[String]>,
         top_prefixes: Option<&Prefixes>,
+        catalogs: Vec<CatalogDescriptor>,
     ) -> ManifestCaps {
         let resolve = |entries: &Option<Vec<WireRule>>| {
             entries.as_ref().map(|entries| {
@@ -414,10 +434,259 @@ impl WireResources {
                 ResourceCaps { rules }
             })
         };
+        let offers_catalog = self.catalog.is_some() || !catalogs.is_empty();
         ManifestCaps {
             stream: resolve(&self.stream),
             subtitles: resolve(&self.subtitles),
+            offers_catalog,
+            catalogs,
         }
+    }
+}
+
+/// Max catalogs kept from a manifest `catalogs` array.
+pub(crate) const MAX_CATALOGS: usize = 32;
+/// Most catalog keys accepted in one addon's stored selection.
+pub const MAX_ADDON_CATALOG_SELECTION: usize = MAX_CATALOGS;
+/// Longest catalog type / id / name token.
+const MAX_CATALOG_TOKEN_BYTES: usize = 64;
+
+fn valid_catalog_token(token: &str) -> bool {
+    (1..=MAX_CATALOG_TOKEN_BYTES).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Catalog ids may also contain ':' (MDBList, Trakt and AIOMetadata lists use
+/// ids such as 'mdblist:12345').
+pub(crate) fn valid_catalog_id(token: &str) -> bool {
+    (1..=MAX_CATALOG_TOKEN_BYTES).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// `catalogs`: bounded list of shelf descriptors (empty / wrong type → empty).
+pub(crate) struct WireCatalogs(pub(crate) Vec<CatalogDescriptor>);
+
+impl<'de> Deserialize<'de> for WireCatalogs {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Vec<CatalogDescriptor>;
+            lenient_visitor!(Vec<CatalogDescriptor>);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map).map(|_| Vec::new())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(MaybeCatalog(cat)) = seq.next_element()? {
+                    if let Some(cat) = cat
+                        && out.len() < MAX_CATALOGS
+                        && !out
+                            .iter()
+                            .any(|c: &CatalogDescriptor| c.type_ == cat.type_ && c.id == cat.id)
+                    {
+                        out.push(cat);
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(V).map(WireCatalogs)
+    }
+}
+
+struct MaybeCatalog(Option<CatalogDescriptor>);
+
+impl<'de> Deserialize<'de> for MaybeCatalog {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<CatalogDescriptor>;
+            lenient_visitor!(Option<CatalogDescriptor>);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq).map(|_| None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut type_ = None;
+                let mut id = None;
+                let mut name = None;
+                let mut supports_skip = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "type" => type_ = map.next_value::<LenientStr>()?.0,
+                        "id" => id = map.next_value::<LenientStr>()?.0,
+                        "name" => name = map.next_value::<LenientStr>()?.0,
+                        "extra" => {
+                            supports_skip |= map.next_value::<WireExtraList>()?.0;
+                        }
+                        "extraSupported" => {
+                            supports_skip |= map.next_value::<WireExtraSupported>()?.0;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let (Some(type_), Some(id)) = (type_, id) else {
+                    return Ok(None);
+                };
+                if !valid_catalog_token(&type_) || !valid_catalog_id(&id) {
+                    return Ok(None);
+                }
+                let name = name
+                    .filter(|n| !n.is_empty())
+                    .map(|n| n.chars().take(MAX_CATALOG_TOKEN_BYTES).collect())
+                    .unwrap_or_else(|| id.clone());
+                Ok(Some(CatalogDescriptor {
+                    type_,
+                    id,
+                    name,
+                    supports_skip,
+                }))
+            }
+        }
+        d.deserialize_any(V).map(MaybeCatalog)
+    }
+}
+
+/// `extra: [{name:"skip",...}, ...]` → whether `skip` is listed.
+struct WireExtraList(bool);
+
+impl<'de> Deserialize<'de> for WireExtraList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = bool;
+            lenient_visitor!(bool);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
+                drain_map(map).map(|_| false)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+                let mut skip = false;
+                while let Some(WireExtraEntry(is_skip)) = seq.next_element()? {
+                    skip |= is_skip;
+                }
+                Ok(skip)
+            }
+        }
+        d.deserialize_any(V).map(WireExtraList)
+    }
+}
+
+struct WireExtraEntry(bool);
+
+impl<'de> Deserialize<'de> for WireExtraEntry {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = bool;
+            lenient_visitor!(bool);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+                Ok(v == "skip")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<bool, A::Error> {
+                drain_seq(seq).map(|_| false)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+                let mut name = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => name = map.next_value::<LenientStr>()?.0,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(name.as_deref() == Some("skip"))
+            }
+        }
+        d.deserialize_any(V).map(WireExtraEntry)
+    }
+}
+
+/// Legacy `extraSupported: ["skip", ...]`.
+struct WireExtraSupported(bool);
+
+impl<'de> Deserialize<'de> for WireExtraSupported {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = bool;
+            lenient_visitor!(bool);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
+                drain_map(map).map(|_| false)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+                let mut skip = false;
+                while let Some(LenientStr(value)) = seq.next_element()? {
+                    if value.as_deref() == Some("skip") {
+                        skip = true;
+                    }
+                }
+                Ok(skip)
+            }
+        }
+        d.deserialize_any(V).map(WireExtraSupported)
     }
 }
 
@@ -455,6 +724,7 @@ impl<'de> Deserialize<'de> for MaybeResources {
                     let rules = match resource {
                         Resource::Stream => out.stream.get_or_insert_with(Vec::new),
                         Resource::Subtitles => out.subtitles.get_or_insert_with(Vec::new),
+                        Resource::Catalog => out.catalog.get_or_insert_with(Vec::new),
                     };
                     if rules.len() < MAX_RULES && !rules.contains(&rule) {
                         rules.push(rule);

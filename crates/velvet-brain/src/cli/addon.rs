@@ -311,7 +311,7 @@ fn skip_reason_label(reason: AioManagerImportSkipReason) -> &'static str {
     match reason {
         AioManagerImportSkipReason::Disabled => "disabled in AIOManager",
         AioManagerImportSkipReason::UnsupportedResources => {
-            "catalog/meta only (no streams or subtitles)"
+            "unsupported resources (no streams, subtitles, or catalogs)"
         }
         AioManagerImportSkipReason::InvalidUrl => "invalid addon URL",
         AioManagerImportSkipReason::PrivateNetworkRequired => {

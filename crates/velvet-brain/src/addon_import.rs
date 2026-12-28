@@ -210,7 +210,7 @@ pub fn plan_aiomanager_preview(
             .map(AddonUrl::origin)
             .or(preview_origin);
 
-        let supported_resource = raw.has_streams || raw.has_subtitles;
+        let supported_resource = raw.has_streams || raw.has_subtitles || raw.has_catalogs;
         let mut importable = false;
         let mut skip_reason = None;
         let mut existing_addon_id = None;
@@ -286,6 +286,7 @@ pub fn plan_aiomanager_preview(
                 origin,
                 has_streams: raw.has_streams,
                 has_subtitles: raw.has_subtitles,
+                has_catalogs: raw.has_catalogs,
                 enabled: raw.enabled,
                 importable,
                 default_selected: false,
@@ -309,10 +310,16 @@ pub fn plan_aiomanager_preview(
             if selected >= remaining_slots {
                 break;
             }
+            // Catalog-only addons stay importable but unchecked, so users opt
+            // into regional or custom catalogs instead of importing duplicate
+            // shelves by default.
+            let catalog_only =
+                !cand.item.has_streams && !cand.item.has_subtitles && cand.item.has_catalogs;
             if cand.item.importable
                 && cand.item.enabled
                 && cand.item.similar_existing_id.is_none()
                 && cand.item.has_streams == want_streams
+                && !catalog_only
                 && !cand.item.default_selected
             {
                 cand.item.default_selected = true;
@@ -588,6 +595,7 @@ mod tests {
         enabled: bool,
         has_streams: bool,
         has_subtitles: bool,
+        has_catalogs: bool,
     ) -> HydraAddon {
         HydraAddon {
             transport_url: url.into(),
@@ -595,6 +603,7 @@ mod tests {
             enabled,
             has_streams,
             has_subtitles,
+            has_catalogs,
         }
     }
 
@@ -618,12 +627,22 @@ mod tests {
                     true,
                     false,
                     false,
+                    true,
+                ),
+                hydra_item(
+                    "https://meta-only.example.com/manifest.json",
+                    "Meta Only",
+                    true,
+                    false,
+                    false,
+                    false,
                 ),
                 hydra_item(
                     "https://aio.example.com/cfg-1/manifest.json",
                     "Duplicate Existing",
                     true,
                     true,
+                    false,
                     false,
                 ),
                 hydra_item(
@@ -632,12 +651,14 @@ mod tests {
                     true,
                     true,
                     false,
+                    false,
                 ),
                 hydra_item(
                     "https://torrentio.strem.fun/secretcfg/manifest.json",
                     "Torrentio RD",
                     true,
                     true,
+                    false,
                     false,
                 ),
                 hydra_item(
@@ -646,12 +667,14 @@ mod tests {
                     true,
                     true,
                     false,
+                    false,
                 ),
                 hydra_item(
                     "http://192.168.1.50:8000/cfg/manifest.json",
                     "LAN Comet",
                     true,
                     true,
+                    false,
                     false,
                 ),
                 hydra_item(
@@ -660,71 +683,79 @@ mod tests {
                     false,
                     false,
                     true,
+                    false,
                 ),
             ],
-            total_remote: 7,
+            total_remote: 8,
             truncated: false,
         };
 
         let plan =
             plan_aiomanager_preview(&collection, &existing, &plugins, true, NetworkScope::Public);
         assert_eq!(plan.remaining_slots, MAX_ADDONS - 1);
-        assert_eq!(
-            plan.candidates[0].item.skip_reason,
-            Some(AioManagerImportSkipReason::UnsupportedResources)
+        // Catalog-only Cinemeta is now importable.
+        assert!(plan.candidates[0].item.importable);
+        assert!(plan.candidates[0].item.has_catalogs);
+        assert!(
+            !plan.candidates[0].item.default_selected,
+            "catalog-only addons are importable but unchecked by default"
         );
-        assert!(!plan.candidates[0].item.importable);
-
         assert_eq!(
             plan.candidates[1].item.skip_reason,
+            Some(AioManagerImportSkipReason::UnsupportedResources)
+        );
+        assert!(!plan.candidates[1].item.importable);
+
+        assert_eq!(
+            plan.candidates[2].item.skip_reason,
             Some(AioManagerImportSkipReason::AlreadyConfigured)
         );
         assert_eq!(
-            plan.candidates[1].item.existing_addon_id.as_deref(),
+            plan.candidates[2].item.existing_addon_id.as_deref(),
             Some("existing-aio")
         );
 
         // Same origin, different path -> importable but unselected by default with similar hint.
-        assert!(plan.candidates[2].item.importable);
-        assert!(!plan.candidates[2].item.default_selected);
+        assert!(plan.candidates[3].item.importable);
+        assert!(!plan.candidates[3].item.default_selected);
         assert_eq!(
-            plan.candidates[2].item.similar_existing_id.as_deref(),
+            plan.candidates[3].item.similar_existing_id.as_deref(),
             Some("existing-aio")
         );
 
         // Overlaps loaded torrentio plugin, still default_selected and importable.
-        assert!(plan.candidates[3].item.importable);
-        assert!(plan.candidates[3].item.default_selected);
+        assert!(plan.candidates[4].item.importable);
+        assert!(plan.candidates[4].item.default_selected);
         assert_eq!(
-            plan.candidates[3].item.overlaps_plugin.as_deref(),
+            plan.candidates[4].item.overlaps_plugin.as_deref(),
             Some("torrentio")
         );
         assert_eq!(
-            plan.candidates[3].item.suggested_id.as_deref(),
+            plan.candidates[4].item.suggested_id.as_deref(),
             Some("torrentio-rd")
         );
 
         // Duplicate within Hydra response.
         assert_eq!(
-            plan.candidates[4].item.skip_reason,
+            plan.candidates[5].item.skip_reason,
             Some(AioManagerImportSkipReason::DuplicateInSource)
         );
 
         // Private LAN addon rejected under Public scope with PrivateNetworkRequired.
         assert_eq!(
-            plan.candidates[5].item.skip_reason,
+            plan.candidates[6].item.skip_reason,
             Some(AioManagerImportSkipReason::PrivateNetworkRequired)
         );
         assert_eq!(
-            plan.candidates[5].item.origin.as_deref(),
+            plan.candidates[6].item.origin.as_deref(),
             Some("http://192.168.1.50:8000")
         );
 
         // Disabled subtitle addon is importable if user opts in, unselected by default.
-        assert!(plan.candidates[6].item.importable);
-        assert!(!plan.candidates[6].item.default_selected);
+        assert!(plan.candidates[7].item.importable);
+        assert!(!plan.candidates[7].item.default_selected);
         assert_eq!(
-            plan.candidates[6].item.skip_reason,
+            plan.candidates[7].item.skip_reason,
             Some(AioManagerImportSkipReason::Disabled)
         );
 
@@ -736,9 +767,9 @@ mod tests {
             true,
             NetworkScope::PrivateOptIn,
         );
-        assert!(cli_plan.candidates[3].item.importable);
-        assert!(!cli_plan.candidates[3].needs_private_network);
-        assert!(cli_plan.candidates[5].item.importable);
-        assert!(cli_plan.candidates[5].needs_private_network);
+        assert!(cli_plan.candidates[4].item.importable);
+        assert!(!cli_plan.candidates[4].needs_private_network);
+        assert!(cli_plan.candidates[6].item.importable);
+        assert!(cli_plan.candidates[6].needs_private_network);
     }
 }

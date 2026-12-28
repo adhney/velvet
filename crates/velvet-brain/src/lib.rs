@@ -340,6 +340,8 @@ pub enum AddonChange {
         name: Option<String>,
         timeout_ms: Option<u64>,
         create_only: bool,
+        /// Catalog shelves to show under Lists; `None` keeps the stored choice.
+        catalogs: Option<Vec<String>>,
     },
 }
 
@@ -5761,6 +5763,7 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
             name,
             timeout_ms,
             create_only,
+            catalogs,
         } => {
             if *create_only && existing.is_some() {
                 return Err(AddonChangeError::Exists.into());
@@ -5771,6 +5774,10 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
             let mut addon = existing.cloned().unwrap_or_default();
             match url {
                 Some(url) => {
+                    // A different addon URL advertises different shelves.
+                    if addon.url != *url {
+                        addon.catalogs = None;
+                    }
                     addon.url = url.clone();
                     addon.playback_links = *playback_links;
                 }
@@ -5784,6 +5791,9 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
             }
             if timeout_ms.is_some() {
                 addon.timeout_ms = *timeout_ms;
+            }
+            if catalogs.is_some() {
+                addon.catalogs = catalogs.clone();
             }
             // The HTTP API can only ever create public addons, and never
             // one whose own engine may stream torrents.

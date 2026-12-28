@@ -375,7 +375,7 @@ user. For Docker, that's `docker compose exec velvet velvet addon …`.
 - `--allow-p2p-engine` opts into the addon's own torrent engine. Only the host can grant this,
   and it makes the addon read-only over HTTP. For Usenet, leave it off and keep the torrent
   engine disabled on the AIOStreams server. See the [setup guide](for-users/AIOSTREAMS.md).
-- `import aiomanager` pulls a one-time snapshot from an AIOManager Hydra endpoint (`GET /hydra/addons`), skips catalog/meta-only and duplicate entries, validates manifests concurrently (unless `--no-validate`), and saves compatible stream/subtitle addons atomically in one `secrets.toml` write without storing the AIOManager API key. The API key is read only from stdin (hidden prompt on a TTY, never argv). `--dry-run` prints the display-safe preview without modifying `secrets.toml`. With `--allow-private-network`, public addons still save without the LAN flag so they stay editable from the phone remote; only addons that target plain `http` or private hosts are marked host-managed.
+- `import aiomanager` pulls a one-time snapshot from an AIOManager Hydra endpoint (`GET /hydra/addons`), skips meta-only and duplicate entries, validates manifests concurrently (unless `--no-validate`), and saves compatible stream/subtitle/catalog addons atomically in one `secrets.toml` write without storing the AIOManager API key. The API key is read only from stdin (hidden prompt on a TTY, never argv). `--dry-run` prints the display-safe preview without modifying `secrets.toml`. With `--allow-private-network`, public addons still save without the LAN flag so they stay editable from the phone remote; only addons that target plain `http` or private hosts are marked host-managed.
 - `remove` deletes the addon's entry from `secrets.toml`.
 
 After writing the file, the CLI asks the running local brain to reload (`POST /api/v1/admin/reload`).
@@ -771,7 +771,7 @@ Without a valid credential these return `401`. Every route except `/api/v1/setup
 | `/api/v1/setup/auth/{provider}/start` | `POST` | Agent sends `{}` or `{ client_id }` → `DeviceAuthStartResponse` |
 | `/api/v1/setup/auth/{provider}/poll` | `POST` | `DeviceAuthPollRequest { session_id }` → `DeviceAuthPollResponse { status, retry_after_secs }` |
 | `/api/v1/setup/addons` | `GET` | → `SetupAddonsResponse { builtin_scrapers, max_addons, addons: AddonInfo[] }` |
-| `/api/v1/setup/addons` | `POST` | `SetupAddonUpdateRequest { id?, name?, url?, timeout_ms?, clear, validate, persist }` → `SetupAddonUpdateResponse { id, addon, removed, persisted, validated?, warning? }` |
+| `/api/v1/setup/addons` | `POST` | `SetupAddonUpdateRequest { id?, name?, url?, timeout_ms?, catalogs?, clear, validate, persist }` → `SetupAddonUpdateResponse { id, addon, removed, persisted, validated?, warning? }` |
 | `/api/v1/setup/addons/validate` | `POST` | `SetupAddonValidateRequest { id }` or `{ url }` → `SetupAddonValidateResponse { id?, valid, status, problem?, manifest_name?, sample_streams?, sample_torrents?, warning? }` |
 | `/api/v1/setup/addons/aiomanager/preview` | `POST` | `SetupAioManagerPreviewRequest { url, api_key }` → `SetupAioManagerPreviewResponse { import_id, expires_in_secs, source_origin, total_remote, truncated, configured_addons, max_addons, remaining_slots, items }` |
 | `/api/v1/setup/addons/aiomanager/import` | `POST` | `SetupAioManagerImportRequest { import_id, keys, validate?, persist? }` → `SetupAioManagerImportResponse { imported_count, skipped_count, failed_count, persisted, results, addons }` |

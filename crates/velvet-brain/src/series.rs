@@ -341,6 +341,10 @@ pub fn feed_meta(feed: &str) -> (String, String) {
     if let Some(c) = discovery_catalog().categories.iter().find(|c| c.id == feed) {
         return (c.label.clone(), c.section.clone());
     }
+    if let Some((_, type_, _)) = velvet_plugins::parse_addon_catalog_feed(feed) {
+        let section = velvet_plugins::section_for_catalog_type(type_).unwrap_or("movies");
+        return (feed.replace(['_', ':'], " "), section.into());
+    }
     let section = if feed.contains("anime") {
         "anime"
     } else if feed.contains("tv") || feed.contains("show") {
@@ -349,6 +353,119 @@ pub fn feed_meta(feed: &str) -> (String, String) {
         "movies"
     };
     (feed.replace(['_', ':'], " "), section.into())
+}
+
+/// Kitsu-only catalog entries become the native `work:<id>` card when the
+/// identity graph knows that Kitsu id; otherwise they are dropped, because
+/// Velvet has no detail or playback path for `anime:kitsu-<id>` yet.
+async fn resolve_kitsu_only_items(state: &BrainState, items: &mut Vec<MediaItem>) {
+    let mut resolved = Vec::with_capacity(items.len());
+    for mut item in items.drain(..) {
+        let Some(kitsu) = item
+            .id
+            .strip_prefix(velvet_plugins::KITSU_ONLY_PREFIX)
+            .map(str::to_owned)
+        else {
+            resolved.push(item);
+            continue;
+        };
+        match state
+            .db
+            .resolve_work_id("kitsu", "anime", &kitsu, None)
+            .await
+        {
+            Ok(Some(work_id)) if state.db.get_work(work_id).await.ok().flatten().is_some() => {
+                item.id = format!("work:{work_id}");
+                item.work_id = Some(work_id);
+                resolved.push(item);
+            }
+            _ => {}
+        }
+    }
+    *items = resolved;
+}
+
+/// The cached copy of a feed page: the in-memory memo, else `brain_kv`.
+async fn cached_feed_page(
+    state: &BrainState,
+    cache_key: &str,
+) -> Option<(Arc<CachedFeedPage>, chrono::DateTime<chrono::Utc>)> {
+    match state.cached_feed_page(cache_key) {
+        Some(hit) => Some(hit),
+        None => {
+            match state.db.kv_get_with_updated_at(cache_key).await {
+                Ok(Some((raw, updated_at))) => serde_json::from_str::<CachedFeedPage>(&raw)
+                    .ok()
+                    .map(|page_data| {
+                        let page_data = Arc::new(page_data);
+                        state.remember_feed_page(cache_key, page_data.clone(), updated_at);
+                        (page_data, updated_at)
+                    }),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Paginated Stremio addon catalog feed. Unknown feeds error; upstream
+/// failures degrade to an empty page so built-in shelves stay healthy.
+/// Pages are cached like other feeds, so repeat visits skip the addon and a
+/// warm page survives a brief upstream failure.
+async fn fetch_addon_catalog_feed_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+) -> Result<FeedPageResponse> {
+    let (title, section) = match state.plugins.addon_catalog_feed_meta(feed).await {
+        Some(meta) => meta,
+        None => bail!("unknown addon catalog feed"),
+    };
+    let cache_key = format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{page}");
+    let cached = cached_feed_page(state, &cache_key).await;
+    let fresh = cached.as_ref().is_some_and(|(_, updated_at)| {
+        velvet_db::is_fresh(*updated_at, chrono::Utc::now(), feed_page_ttl_secs(feed))
+    });
+    let page_data = if let (true, Some((page_data, _))) = (fresh, cached.as_ref()) {
+        page_data.clone()
+    } else {
+        let fetched = match state.plugins.fetch_addon_catalog_feed(feed, page).await? {
+            Some(page) => page,
+            None => bail!("unknown addon catalog feed"),
+        };
+        if fetched.items.is_empty()
+            && let Some((page_data, _)) = cached.as_ref()
+        {
+            // Keep the warm page through an upstream blip or an empty answer.
+            page_data.clone()
+        } else {
+            let mut items = fetched.items;
+            resolve_kitsu_only_items(state, &mut items).await;
+            let observed_at = chrono::Utc::now();
+            finish_feed_page(
+                state,
+                feed,
+                false,
+                &cache_key,
+                fetched.has_more,
+                items,
+                observed_at,
+            )
+            .await?
+        }
+    };
+    let mut items = page_data.items.clone();
+    crate::wrestling::retain_visible(&mut items, state.wrestling_enabled());
+    if let Err(err) = state.db.attach_latest_progress(&mut items).await {
+        tracing::debug!(feed, error = %err, "batched feed progress failed");
+    }
+    Ok(FeedPageResponse {
+        feed: feed.into(),
+        title,
+        section,
+        page,
+        has_more: page_data.has_more,
+        items,
+    })
 }
 
 pub async fn fetch_feed_page(
@@ -362,6 +479,9 @@ pub async fn fetch_feed_page(
     }
     if crate::tonight::is_tonight_feed(feed) {
         return crate::tonight::fetch_tonight_feed(state, feed, page).await;
+    }
+    if velvet_plugins::is_addon_catalog_feed(feed) {
+        return fetch_addon_catalog_feed_page(state, feed, page).await;
     }
     if is_unknown_shelf_feed(feed) {
         bail!("unknown studio or network shelf");

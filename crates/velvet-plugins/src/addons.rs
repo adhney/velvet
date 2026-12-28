@@ -10,10 +10,10 @@
 //! (https-only, port 443, no IP literals). Keeping the client here leaves the
 //! Wasm sandbox untouched; this module applies its own, stricter-by-default
 //! network policy to the few URL shapes it ever requests:
-//! `GET <base>/stream/<type>/<id>.json`, `GET <base>/subtitles/<type>/<id>.json`
-//! (ids are the `(type, id)` pairs the addon's manifest accepts, see
-//! [`crate::addon_caps`]) and `<base>/manifest.json` (validation and
-//! capabilities).
+//! `GET <base>/stream/<type>/<id>.json`, `GET <base>/subtitles/<type>/<id>.json`,
+//! `GET <base>/catalog/<type>/<id>[/skip=N].json` (ids are the `(type, id)`
+//! pairs the addon's manifest accepts, see [`crate::addon_caps`]) and
+//! `<base>/manifest.json` (validation and capabilities).
 //!
 //! Secret handling rules enforced here:
 //! - the URL is only held by [`AddonSecret`] / [`AddonUrl`], whose `Debug`
@@ -146,6 +146,13 @@ pub struct AddonSecret {
     pub playback_links: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Catalog shelves this addon shows under Lists, each `<type>:<catalog_id>`
+    /// (for example `movie:mdblist:12345`). Unset uses the default: a
+    /// catalog-only addon shows every shelf it advertises, while an addon that
+    /// also serves streams or subtitles shows none until the user picks some.
+    /// An empty list shows none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogs: Option<Vec<String>>,
     /// Came from `VELVET_ADDON_*` environment variables; never persisted.
     #[serde(skip)]
     pub from_env: bool,
@@ -330,7 +337,18 @@ impl AddonUrl {
         self.join(&["subtitles", target.kind, &format!("{}.json", target.id)])
     }
 
-    fn join(&self, segments: &[&str]) -> Url {
+    /// `GET <base>/catalog/<type>/<id>.json`, or
+    /// `…/catalog/<type>/<id>/skip=<n>.json` when paginating with `skip`.
+    pub(crate) fn catalog_url(&self, type_: &str, id: &str, skip: Option<u32>) -> Url {
+        match skip {
+            Some(skip) if skip > 0 => {
+                self.join(&["catalog", type_, id, &format!("skip={skip}.json")])
+            }
+            _ => self.join(&["catalog", type_, &format!("{id}.json")]),
+        }
+    }
+
+    pub(crate) fn join(&self, segments: &[&str]) -> Url {
         let mut url = self.base.clone();
         if let Ok(mut path) = url.path_segments_mut() {
             path.pop_if_empty().extend(segments);
@@ -581,6 +599,8 @@ pub(crate) struct StremioAddon {
     pub(crate) from_env: bool,
     /// The host allowed this addon's own engine to stream torrents.
     pub(crate) allow_p2p_engine: bool,
+    /// [`AddonSecret::catalogs`]: shelves picked for Lists, if the user chose.
+    pub(crate) catalogs: Option<Vec<String>>,
     /// Which configuration of this addon id this is ([`Incarnations`]).
     /// Zero until the addon is published in a host's routes.
     pub(crate) incarnation: u64,
@@ -711,6 +731,7 @@ impl StremioAddon {
             sample_note: None,
             playback_links: false,
             recent_plays: Vec::new(),
+            catalogs: Vec::new(),
         }
     }
 }
@@ -767,6 +788,7 @@ pub(crate) fn resolve_addons(
                 timeout,
                 from_env: secret.from_env,
                 allow_p2p_engine: secret.allow_p2p_engine,
+                catalogs: secret.catalogs.clone(),
                 incarnation: 0,
             })),
             (problem, normalized) => {
@@ -788,6 +810,7 @@ pub(crate) fn resolve_addons(
                     sample_note: None,
                     playback_links: false,
                     recent_plays: Vec::new(),
+                    catalogs: Vec::new(),
                 });
                 continue;
             }
@@ -967,9 +990,9 @@ impl std::fmt::Display for AddonError {
             Self::Status(code) => write!(f, "HTTP {code}"),
             Self::TooLarge => write!(f, "response exceeds {MAX_RESPONSE_BYTES} bytes"),
             Self::InvalidResponse => f.write_str("response is not valid JSON"),
-            Self::NotStremioAddon => {
-                f.write_str("manifest does not describe a Stremio stream or subtitles addon")
-            }
+            Self::NotStremioAddon => f.write_str(
+                "manifest does not describe a Stremio stream, subtitles, or catalog addon",
+            ),
         }
     }
 }
@@ -1041,7 +1064,7 @@ pub(crate) fn stremio_target(
     }
 }
 
-fn valid_imdb_id(id: &str) -> bool {
+pub(crate) fn valid_imdb_id(id: &str) -> bool {
     id.strip_prefix("tt").is_some_and(|digits| {
         (1..=12).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
     })
@@ -1305,22 +1328,29 @@ pub struct ManifestProbe {
     pub name: Option<String>,
     /// Subtitle-only manifests are valid, but never supply playback.
     pub has_streams: bool,
+    /// Catalog-only manifests are valid and appear in discovery.
+    pub has_catalogs: bool,
 }
 
 /// A fetched manifest: what probes report and what scrapes route by.
 #[derive(Debug)]
 pub(crate) struct FetchedManifest {
     pub(crate) probe: ManifestProbe,
-    /// `None` when the manifest has no `resources` array (not a manifest).
+    /// `None` when the manifest has no usable `resources` / `catalogs`.
     pub(crate) caps: Option<crate::addon_caps::ManifestCaps>,
 }
 
 impl FetchedManifest {
-    /// A usable addon offers `stream` or `subtitles` (subtitle-only addons
-    /// are valid).
+    /// A usable addon offers `stream`, `subtitles`, and/or `catalog`
+    /// (catalog-only and subtitle-only addons are valid).
     pub(crate) fn usable(&self) -> Result<ManifestProbe, AddonError> {
         match &self.caps {
-            Some(caps) if caps.stream.is_some() || caps.subtitles.is_some() => {
+            Some(caps)
+                if caps.stream.is_some()
+                    || caps.subtitles.is_some()
+                    || caps.offers_catalog
+                    || !caps.catalogs.is_empty() =>
+            {
                 Ok(self.probe.clone())
             }
             _ => Err(AddonError::NotStremioAddon),
@@ -1354,13 +1384,16 @@ pub(crate) async fn fetch_manifest(
         probe: ManifestProbe {
             name: manifest.name.as_deref().and_then(sanitize_label),
             has_streams: caps.as_ref().is_some_and(|caps| caps.stream.is_some()),
+            has_catalogs: caps
+                .as_ref()
+                .is_some_and(|caps| caps.offers_catalog || !caps.catalogs.is_empty()),
         },
         caps,
     })
 }
 
 /// Fetch `<base>/manifest.json` and require a Stremio manifest that offers
-/// the `stream` or the `subtitles` resource.
+/// the `stream`, `subtitles`, and/or `catalog` resource.
 pub(crate) async fn probe_manifest(
     transport: &dyn HttpTransport,
     url: &AddonUrl,
@@ -1711,7 +1744,7 @@ impl<'de> Deserialize<'de> for WireResponse {
 }
 
 /// A manifest: whether it is an object, its `name`, the top-level `types` /
-/// `idPrefixes`, and its `resources` (see [`crate::addon_caps`]).
+/// `idPrefixes`, its `resources`, and its `catalogs` (see [`crate::addon_caps`]).
 /// Inheritance is resolved in [`WireManifest::caps`], after the whole object
 /// has been read, because key order is arbitrary. Duplicate keys keep the
 /// last value, like a JSON object.
@@ -1723,17 +1756,35 @@ pub(crate) struct WireManifest {
     offers_streams: bool,
     /// Any `resources` entry is the subtitles resource.
     offers_subtitles: bool,
+    /// Any `resources` entry is the catalog resource, or `catalogs` is set.
+    offers_catalogs: bool,
     types: Option<Vec<String>>,
     id_prefixes: Option<crate::addon_caps::Prefixes>,
     resources: Option<crate::addon_caps::WireResources>,
+    catalogs: Vec<crate::addon_caps::CatalogDescriptor>,
 }
 
 impl WireManifest {
     /// Per-resource rules after top-level inheritance; `None` without a
-    /// `resources` array.
+    /// `resources` array and without any `catalogs`.
     pub(crate) fn caps(&self) -> Option<crate::addon_caps::ManifestCaps> {
-        let resources = self.resources.as_ref().filter(|_| self.is_object)?;
-        Some(resources.resolve(self.types.as_deref(), self.id_prefixes.as_ref()))
+        if !self.is_object {
+            return None;
+        }
+        match &self.resources {
+            Some(resources) => Some(resources.resolve(
+                self.types.as_deref(),
+                self.id_prefixes.as_ref(),
+                self.catalogs.clone(),
+            )),
+            None if !self.catalogs.is_empty() => Some(crate::addon_caps::ManifestCaps {
+                stream: None,
+                subtitles: None,
+                offers_catalog: true,
+                catalogs: self.catalogs.clone(),
+            }),
+            None => None,
+        }
     }
 }
 
@@ -1759,7 +1810,7 @@ impl<'de> Deserialize<'de> for WireManifest {
                 drain_seq(seq).map(|_| WireManifest::default())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WireManifest, A::Error> {
-                use crate::addon_caps::{MaybeResources, WirePrefixes, WireTypes};
+                use crate::addon_caps::{MaybeResources, WireCatalogs, WirePrefixes, WireTypes};
                 let mut out = WireManifest {
                     is_object: true,
                     ..Default::default()
@@ -1770,6 +1821,7 @@ impl<'de> Deserialize<'de> for WireManifest {
                         "types" => out.types = map.next_value::<WireTypes>()?.0,
                         "idPrefixes" => out.id_prefixes = map.next_value::<WirePrefixes>()?.0,
                         "resources" => out.resources = map.next_value::<MaybeResources>()?.0,
+                        "catalogs" => out.catalogs = map.next_value::<WireCatalogs>()?.0,
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -1780,6 +1832,8 @@ impl<'de> Deserialize<'de> for WireManifest {
                     .resources
                     .as_ref()
                     .is_some_and(|r| r.subtitles.is_some());
+                out.offers_catalogs = out.resources.as_ref().is_some_and(|r| r.catalog.is_some())
+                    || !out.catalogs.is_empty();
                 Ok(out)
             }
         }
@@ -4366,6 +4420,43 @@ mod tests {
     #[test]
     fn manifest_decoder_accepts_string_and_object_resources_only() {
         let decode = |b: &str| serde_json::from_str::<WireManifest>(b).unwrap();
+        let shelves = decode(
+            r#"{"name":"Cinemeta","resources":["catalog","meta"],"catalogs":[
+                {"type":"movie","id":"top","name":"Top","extra":[{"name":"skip"}]},
+                {"type":"series","id":"top","name":"Series","extraSupported":["genre","skip"]}
+            ]}"#,
+        );
+        let caps = shelves.caps().unwrap();
+        assert!(caps.offers_catalog);
+        assert_eq!(caps.catalogs.len(), 2);
+        assert!(caps.catalogs.iter().all(|c| c.supports_skip));
+        let lists = decode(
+            r#"{"name":"MDBList","resources":["catalog"],"catalogs":[
+                {"type":"movie","id":"mdblist:12345","name":"My List"},
+                {"type":"movie","id":"bad/slash","name":"Slash"}
+            ]}"#,
+        );
+        let caps = lists.caps().unwrap();
+        assert_eq!(
+            caps.catalogs
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mdblist:12345"],
+            "colon ids are kept, path separators are not"
+        );
+        assert!(
+            FetchedManifest {
+                probe: ManifestProbe {
+                    name: Some("Cinemeta".into()),
+                    has_streams: false,
+                    has_catalogs: true,
+                },
+                caps: Some(caps),
+            }
+            .usable()
+            .is_ok()
+        );
         let m =
             decode(r#"{"name":"AIO","resources":["catalog",{"name":"stream","types":["movie"]}]}"#);
         assert!(m.is_object && m.offers_streams && m.name.as_deref() == Some("AIO"));
@@ -4790,15 +4881,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(probe.name.as_deref(), Some("AIOStreams | ElfHosted"));
+        let catalog_only = probe_manifest(
+            &Fixed(200, r#"{"resources":["catalog"],"catalogs":[{"type":"movie","id":"top","name":"Top"}]}"#),
+            &url,
+            NetworkScope::Public,
+        )
+        .await
+        .unwrap();
+        assert!(catalog_only.has_catalogs && !catalog_only.has_streams);
+        let catalog_resource_only = probe_manifest(
+            &Fixed(200, r#"{"resources":["catalog"]}"#),
+            &url,
+            NetworkScope::Public,
+        )
+        .await
+        .unwrap();
+        assert!(catalog_resource_only.has_catalogs);
         for (status, body, expected) in [
-            (
-                200,
-                r#"{"resources":["catalog"]}"#,
-                AddonError::NotStremioAddon,
-            ),
             (200, r#"["stream"]"#, AddonError::NotStremioAddon),
             (200, "<html>", AddonError::InvalidResponse),
             (401, "{}", AddonError::Status(401)),
+            (
+                200,
+                r#"{"resources":["meta"]}"#,
+                AddonError::NotStremioAddon,
+            ),
         ] {
             assert_eq!(
                 probe_manifest(&Fixed(status, body), &url, NetworkScope::Public).await,
@@ -4937,6 +5044,7 @@ mod tests {
             timeout: DEFAULT_ADDON_TIMEOUT,
             from_env: false,
             allow_p2p_engine: false,
+            catalogs: None,
             incarnation: 1,
         }
     }

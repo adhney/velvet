@@ -1278,10 +1278,17 @@ fn auth_error(err: DeviceAuthError) -> ApiError {
 }
 
 async fn list_addons(State(state): State<Arc<BrainState>>) -> Json<SetupAddonsResponse> {
+    let mut addons = state.plugins.custom_addons();
+    let mut choices = state.plugins.addon_catalog_choices().await;
+    for addon in &mut addons {
+        if let Some(catalogs) = choices.remove(&addon.id) {
+            addon.catalogs = catalogs;
+        }
+    }
     Json(SetupAddonsResponse {
         builtin_scrapers: state.plugins.builtin_scrapers_enabled(),
         max_addons: MAX_ADDONS,
-        addons: state.plugins.custom_addons(),
+        addons,
     })
 }
 
@@ -1379,7 +1386,11 @@ async fn update_addon(
     let request = payload_body(payload)?;
     let persist = request.persist;
     if request.clear {
-        if request.url.is_some() || request.name.is_some() || request.timeout_ms.is_some() {
+        if request.url.is_some()
+            || request.name.is_some()
+            || request.timeout_ms.is_some()
+            || request.catalogs.is_some()
+        {
             return Err(invalid_addon("send only the id with clear=true"));
         }
         let id = checked_addon_id(request.id.as_deref().unwrap_or_default())?;
@@ -1485,12 +1496,34 @@ async fn update_addon(
             None
         }
     });
+    let catalogs = match request.catalogs {
+        Some(keys) => {
+            if keys.len() > velvet_plugins::MAX_ADDON_CATALOG_SELECTION {
+                return Err(invalid_addon("too many catalogs selected"));
+            }
+            let mut cleaned: Vec<String> = Vec::with_capacity(keys.len());
+            for key in keys {
+                let key = key.trim().to_string();
+                if !velvet_plugins::valid_catalog_key(&key) {
+                    return Err(invalid_addon(
+                        "catalogs must be <type>:<catalog_id> keys, with type movie, series, tv, or anime",
+                    ));
+                }
+                if !cleaned.contains(&key) {
+                    cleaned.push(key);
+                }
+            }
+            Some(cleaned)
+        }
+        None => None,
+    };
     let change = AddonChange::Upsert {
         url: url.map(|url| url.expose_secret().to_string()),
         playback_links,
         name,
         timeout_ms: request.timeout_ms,
         create_only,
+        catalogs,
     };
     run_addon_change(state, id, change, persist, validated, warning).await
 }

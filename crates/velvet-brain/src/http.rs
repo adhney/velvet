@@ -1226,9 +1226,24 @@ async fn feed_page(
             "unknown studio or network shelf",
         ));
     }
+    if velvet_plugins::is_addon_catalog_feed(&feed)
+        && state.plugins.addon_catalog_feed_meta(&feed).await.is_none()
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "unknown addon catalog feed",
+        ));
+    }
     let mut page = crate::series::fetch_feed_page(&state, &feed, params.page.unwrap_or(1))
         .await
-        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+        .map_err(|err| {
+            let msg = err.to_string();
+            if msg.contains("unknown addon catalog") {
+                api_error(StatusCode::BAD_REQUEST, err)
+            } else {
+                api_error(StatusCode::BAD_GATEWAY, err)
+            }
+        })?;
     state
         .filter_cards(&state.content_profile().await?, vec![&mut page.items])
         .await?;
