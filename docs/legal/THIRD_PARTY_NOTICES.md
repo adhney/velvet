@@ -21,10 +21,10 @@ This repository vendors or bundles the following third-party source libraries, g
 | Clay | `0.14` | Provided via Kiln `v1.0.0-rc.1` (`deps/clay.h`) | zlib/libpng | Shipped in TV engine & simulator |
 | `stb_truetype` | `1.28` | Provided via Kiln `v1.0.0-rc.1` (`deps/stb_truetype.h`) | MIT or Public Domain (Unlicense) | Host-only simulator synthetic Clearlogo tool (excluded from Android `.so`) |
 | Goose Runtime / Compiler | Runtime `ce832afee04f` / Compiler `96bc6e2` | [`crates/velvet-ranker/generated/ranker_goose.c`](../../crates/velvet-ranker/generated/ranker_goose.c) | Apache-2.0 | Compiled into `velvet-ranker` |
-| Fraunces | `1.000` (`SOFT=100`, `opsz=72`) | `client-tv/engine/assets/Fraunces-SoftSemiBold.ttf`, `client-tv/webos/fonts/fraunces-soft-semibold.woff2`, `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2` | SIL OFL 1.1 | Brand display, wordmark, and editorial titles across TV engine, webOS, Web Remote, and `getvelvet.tv` |
-| Plus Jakarta Sans | `2.7` | `client-tv/engine/assets/PlusJakartaSans-{Regular,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`, `client-tv/webos/fonts/plus-jakarta-sans-*.woff2`, `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | SIL OFL 1.1 | Primary UI & display typeface across TV, webOS, Web Remote, and `getvelvet.tv` |
-| JetBrains Mono | `2.304` | `client-tv/engine/assets/JetBrainsMono-Medium.ttf`, `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`, `client-tv/webos/fonts/jetbrains-mono-medium.woff2`, `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | SIL OFL 1.1 | Tabular clocks, timecodes, pair codes, and technical copy |
-| Noto Sans | `2.015` | `client-tv/android/app/src/main/assets/fonts/NotoSans-{Regular,Medium,MediumItalic,Bold,BoldItalic}.ttf`, `client-tv/webos/fonts/noto-sans-*.woff2`, `web-remote/fonts/noto-sans-*.woff2` | SIL OFL 1.1 | Android subtitles, webOS caption/script fallback, Web Remote script fallback |
+| Fraunces | `1.000` (`SOFT=100`, `opsz=72`) | `client-tv/engine/assets/Fraunces-SoftSemiBold.ttf`, `client-tv/web-shell/fonts/fraunces-soft-semibold.woff2`, `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2` | SIL OFL 1.1 | Brand display, wordmark, and editorial titles across TV engine, webOS, Web Remote, and `getvelvet.tv` |
+| Plus Jakarta Sans | `2.7` | `client-tv/engine/assets/PlusJakartaSans-{Regular,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`, `client-tv/web-shell/fonts/plus-jakarta-sans-*.woff2`, `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | SIL OFL 1.1 | Primary UI & display typeface across TV, webOS, Web Remote, and `getvelvet.tv` |
+| JetBrains Mono | `2.304` | `client-tv/engine/assets/JetBrainsMono-Medium.ttf`, `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`, `client-tv/web-shell/fonts/jetbrains-mono-medium.woff2`, `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | SIL OFL 1.1 | Tabular clocks, timecodes, pair codes, and technical copy |
+| Noto Sans | `2.015` | `client-tv/android/app/src/main/assets/fonts/NotoSans-{Regular,Medium,MediumItalic,Bold,BoldItalic}.ttf`, `client-tv/web-shell/fonts/noto-sans-*.woff2`, `web-remote/fonts/noto-sans-*.woff2` | SIL OFL 1.1 | Android subtitles, webOS caption/script fallback, Web Remote script fallback |
 
 ---
 
@@ -68,7 +68,7 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
 
 - **Files:**
   - `client-tv/engine/assets/Fraunces-SoftSemiBold.ttf`
-  - `client-tv/webos/fonts/fraunces-soft-semibold.woff2`
+  - `client-tv/web-shell/fonts/fraunces-soft-semibold.woff2`
   - `web-remote/fonts/fraunces-variable.woff2`
   - `site/public/assets/fonts/fraunces-variable.woff2`
 - **Copyright:** `Copyright 2020 The Fraunces Project Authors (https://github.com/undercasetype/Fraunces)`
@@ -79,7 +79,7 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
 - **Files:**
   - `client-tv/engine/assets/PlusJakartaSans-{Regular,Bold}.ttf`
   - `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`
-  - `client-tv/webos/fonts/plus-jakarta-sans-*.woff2`
+  - `client-tv/web-shell/fonts/plus-jakarta-sans-*.woff2`
   - `web-remote/fonts/plus-jakarta-sans-variable.woff2`
   - `site/public/assets/fonts/plus-jakarta-sans-variable.woff2`
 - **Copyright:** `Copyright 2020 The Plus Jakarta Sans Project Authors (https://github.com/tokotype/PlusJakartaSans)`
@@ -90,7 +90,7 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
 - **Files:**
   - `client-tv/engine/assets/JetBrainsMono-Medium.ttf`
   - `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`
-  - `client-tv/webos/fonts/jetbrains-mono-medium.woff2`
+  - `client-tv/web-shell/fonts/jetbrains-mono-medium.woff2`
   - `web-remote/fonts/jetbrains-mono-variable.woff2`
   - `site/public/assets/fonts/jetbrains-mono-variable.woff2`
 - **Copyright:** `Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)`
@@ -104,7 +104,7 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
   - `client-tv/android/app/src/main/assets/fonts/NotoSans-MediumItalic.ttf`
   - `client-tv/android/app/src/main/assets/fonts/NotoSans-Bold.ttf`
   - `client-tv/android/app/src/main/assets/fonts/NotoSans-BoldItalic.ttf`
-  - `client-tv/webos/fonts/noto-sans-*.woff2`
+  - `client-tv/web-shell/fonts/noto-sans-*.woff2`
   - `web-remote/fonts/noto-sans-*.woff2`
 - **Copyright:** `Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)`
 - **License:** SIL Open Font License, Version 1.1
@@ -113,9 +113,9 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
 
 ## Additional Notes
 
-- **TV & release packaging:** `velvet-tv.apk` bundles `LICENSE` (AGPL-3.0-only), `LICENSE-MIT`, and `THIRD_PARTY_NOTICES.md` under `assets/licenses/`, and `velvet-webos.ipk` bundles the same three files inside the application root. Release tarballs and the container image (`/usr/share/velvet/`) carry the same files plus `GOOSE-LICENSE`.
+- **TV & release packaging:** `velvet-tv.apk` bundles `LICENSE` (AGPL-3.0-only), `LICENSE-MIT`, and `THIRD_PARTY_NOTICES.md` under `assets/licenses/`, and `velvet-webos.ipk` and `velvet-tizen-unsigned.wgt` bundle the same three files inside the application root. Release tarballs and the container image (`/usr/share/velvet/`) carry the same files plus `GOOSE-LICENSE`.
 - **Container runtime packages:** The official `ghcr.io/getvelvet/velvet-brain` image (`debian:bookworm-slim`) installs stock Debian packages (`ca-certificates`, `curl`, `ffmpeg`, `tini`). `velvet-brain` invokes `ffmpeg` only as a separate subprocess (never linked) for Watch Here remuxing; Debian's `ffmpeg` and its runtime libraries are distributed under their upstream LGPL/GPL/permissive licenses with per-package notices at `/usr/share/doc/*/copyright` inside the image and corresponding source packages published in the Debian Bookworm archive.
-- **Navigation sound effects:** The bundled WAV files in `client-tv/android/app/src/main/res/raw/nav_*.wav` are procedurally synthesized in-repo by [`scripts/generate-nav-sounds.py`](../../scripts/generate-nav-sounds.py) and contain no third-party audio samples.
+- **Navigation sound effects:** The bundled WAV files in `client-tv/android/app/src/main/res/raw/nav_*.wav` and `client-tv/web-shell/audio/nav_*.wav` are procedurally synthesized in-repo by [`scripts/generate-nav-sounds.py`](../../scripts/generate-nav-sounds.py) and contain no third-party audio samples.
 - **Package-managed dependencies:** All redistributed Rust, Android/Kotlin, and MoonBit runtime dependencies—together with their crate-specific notices and full license texts—are inventoried in [Package-Managed Dependencies](#package-managed-dependencies) below and kept in sync with [`Cargo.lock`](../../Cargo.lock), [`client-tv/android/app/build.gradle.kts`](../../client-tv/android/app/build.gradle.kts), and [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) via `scripts/update-third-party-notices.py --check`.
 
 ---

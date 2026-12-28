@@ -43,6 +43,7 @@ def _synthetic_checksums(extra: list[str] | None = None, reverse: bool = False) 
         "velvet-plugins.tar.gz",
         "velvet-tv.apk",
         "velvet-webos.ipk",
+        "velvet-tizen-unsigned.wgt",
         "THIRD_PARTY_NOTICES.md",
     ]
     if extra:
@@ -453,6 +454,45 @@ No version information found in this file.
             data,
             {"com.apple.security.cs.allow-unsigned-executable-memory": True},
         )
+
+
+class TestStageWebTv(unittest.TestCase):
+    """scripts/stage-web-tv.py on a copy of the checkout. The real cores need a Zig build, so these are stand-ins."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name) / "velvet"
+        repo = PACKAGING_DIR.parent
+        for name in ("client-tv/web-shell", "client-tv/webos", "docs/legal"):
+            shutil.copytree(repo / name, self.root / name, ignore=shutil.ignore_patterns("tests", "dist", "wasm"))
+        (self.root / "scripts").mkdir()
+        for name in ("LICENSE", "scripts/stage-web-tv.py"):
+            shutil.copyfile(repo / name, self.root / name)
+        self._write_cores("client-tv/web-shell/wasm", b"built")
+
+    def _write_cores(self, directory: str, data: bytes) -> None:
+        (self.root / directory).mkdir()
+        for name in ("velvet_core.wasm", "velvet_core_simd.wasm"):
+            (self.root / directory / name).write_bytes(data)
+
+    def _stage(self, out: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(self.root / "scripts/stage-web-tv.py"), "--platform", "webos", "--out", str(self.root / out)],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_cores_left_by_an_older_checkout_are_neither_in_the_way_nor_shipped(self) -> None:
+        self._write_cores("client-tv/webos/wasm", b"stale")
+        result = self._stage("app")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "app/wasm/velvet_core.wasm").read_bytes(), b"built")
+
+    def test_any_other_stray_entry_is_still_refused(self) -> None:
+        (self.root / "client-tv/webos/notes").mkdir()
+        result = self._stage("app")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected entry client-tv/webos/notes", result.stderr)
 
 
 if __name__ == "__main__":
