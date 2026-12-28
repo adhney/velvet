@@ -3172,6 +3172,63 @@ function profileFixture(extra = {}, options = {}) {
   return { ...harness, roster: list, setRoom, connect, node: remote.elementById };
 }
 
+test("Diagnostics bind the viewer and discard pending responses on a room switch", async () => {
+  const requests = [];
+  const { connect, remote, node, setRoom } = profileFixture({
+    "GET /api/v1/diagnostics": (_body, _calls, init) => new Promise(resolve => {
+      requests.push({ headers: init.headers, finish: () => resolve([200, { slots: [], devices: [] }]) });
+    }),
+  });
+  await connect(ALEX_AUDIENCE);
+  remote.api.openSetupSheet("diagnostics");
+  await settle();
+  assert.equal(requests.at(-1).headers["X-Velvet-Device"], TV.device_id);
+  assert.equal(requests.at(-1).headers["X-Velvet-Profile"], ALEX.id);
+  requests.at(-1).finish();
+  await settle();
+  assert.equal(node("diag-copy").disabled, false);
+  remote.api.setActiveSetupTab("diagnostics", { load: true });
+  await settle();
+  const previous = requests.at(-1);
+  setRoom(null);
+  assert.equal(node("diag-copy").disabled, true);
+  previous.finish();
+  await settle();
+  assert.equal(node("diag-content").children.length, 0);
+  assert.equal(requests.at(-1).headers["X-Velvet-Profile"], EVERYONE.id);
+});
+
+test("A same-viewer policy revision clears Diagnostics and rejects the old probe", async () => {
+  const requests = [];
+  const { connect, remote, node, roster } = profileFixture({
+    "GET /api/v1/diagnostics": () => new Promise(resolve => {
+      requests.push(() => resolve([200, { slots: [], devices: [] }]));
+    }),
+  });
+  await connect(ALEX_AUDIENCE);
+  remote.api.openSetupSheet("diagnostics");
+  await settle();
+  requests[0]();
+  await settle();
+  assert.equal(node("diag-copy").disabled, false);
+  node("diag-probe").dispatch("click");
+  await settle();
+  assert.equal(requests.length, 2);
+  roster.profiles = roster.profiles.map(p => p.id === ALEX.id ? { ...p, policy_rev: 1 } : p);
+  remote.socket.receive({ type: "profiles_changed" });
+  await settle();
+  assert.equal(requests.length, 3);
+  assert.equal(node("diag-content").children.length, 0);
+  assert.equal(node("diag-copy").disabled, true);
+  requests[1]();
+  await settle();
+  assert.equal(node("diag-copy").disabled, true);
+  assert.equal(node("diag-content").children.length, 0);
+  requests[2]();
+  await settle();
+  assert.equal(node("diag-copy").disabled, false);
+});
+
 test("Profiles bind the startup Throw once to the first room and discard late results on the next switch", async () => {
   const requests = [];
   let finish;
@@ -10400,7 +10457,9 @@ test("Trakt Setup card shows app credentials when missing, upgrades Client-ID-on
           plugins: [],
           slots: [
             { slot: "tmdb", label: "TMDb", role: "catalog", configured: true, status: "ok" },
-            { slot: "trakt", label: "Trakt", role: "catalog", configured: true, status: "ok", account: diagAccount },
+            { slot: "trakt", label: "Trakt", role: "catalog", configured: true, status: "ok", account: diagAccount,
+              runtime_health: { state: "rate_limited", retry_after_secs: 32 },
+              subscription: { plan: "VIP", days_remaining: 6, quota_used_pct: 73 } },
           ],
           devices: [],
           recent_resolves: [],
@@ -10469,6 +10528,7 @@ test("Trakt Setup card shows app credentials when missing, upgrades Client-ID-on
   await settle();
   const diagText = allText(remote.elementById("diag-content"));
   assert.match(diagText, /@cinephile/);
+  assert.match(diagText, /rate limited · Retry in 32s · VIP · 6 days left · 73% used/);
 
   // 5) Sign out sends session_only: true so Client ID stays saved, and Replace on Client-ID-only opens manual entry.
   const secretPosts = [];

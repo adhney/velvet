@@ -1158,7 +1158,7 @@
 
   // Only attach a viewer to personal Brain routes. Setup, artwork, provider URLs
   // and an already-issued Watch Here lease must never inherit a new room.
-  const PERSONAL_PATH = /^\/api\/v1\/(?:home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
+  const PERSONAL_PATH = /^\/api\/v1\/(?:system\/status|diagnostics|home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
   const PARENTAL_TOKEN_PATH = /^\/api\/v1\/(?:profiles|setup|admin|diagnostics|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/(?:audience|profile))?(?:\?|$)/;
   const SETUP_PIN_RETRY_PATH = /^\/api\/v1\/(?:setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/profile)?(?:\?|$)/;
 
@@ -15115,7 +15115,9 @@
     const diagAddons = Array.isArray(d.addons) ? d.addons.map(toAddonInfo).filter(Boolean) : null;
     const diagAdapters = Array.isArray(d.adapters) ? d.adapters.map(toServerInfo).filter(Boolean) : [];
     const hasProviderFault = providers.some(
-      (p) => p && (p.status === "invalid" || p.status === "unreachable"),
+      (p) => p && (p.status === "invalid" || p.status === "unreachable" ||
+        (p.runtime_health && !["unknown", "healthy"].includes(p.runtime_health.state)) ||
+        (!p.subscription?.stale && p.subscription?.days_remaining <= 7)),
     ) || (diagAddons || []).some((a) => a.status === "invalid" || a.status === "unreachable")
       || diagAdapters.some((a) => a.enabled && (a.status === "invalid" || a.status === "unreachable"));
     const noScrapers = d.builtin_scrapers === false && !(diagAddons || []).some(addonIsUsable);
@@ -15285,6 +15287,17 @@
         nameWrap.append(element("span", "diag-row-name", p.label || p.slot));
         const roleParts = [p.role, p.account?.username ? `@${p.account.username}` : null].filter(Boolean);
         if (roleParts.length) nameWrap.append(element("span", "diag-row-role", roleParts.join(" · ")));
+        const health = p.runtime_health;
+        const sub = p.subscription;
+        const details = [];
+        if (health?.state && health.state !== "unknown") details.push(health.state.replaceAll("_", " "));
+        if (health?.retry_after_secs > 0) details.push("Retry in " + health.retry_after_secs + "s");
+        if (sub?.plan) details.push(sub.plan);
+        if (sub?.state === "expired") details.push("Subscription expired");
+        else if (Number.isInteger(sub?.days_remaining)) details.push(sub.days_remaining + " days left");
+        if (Number.isFinite(sub?.quota_used_pct)) details.push(Math.round(sub.quota_used_pct) + "% used");
+        if (sub?.stale) details.push("Last known status");
+        if (details.length) nameWrap.append(element("span", "diag-row-role", details.join(" · ")));
         const info = formatStatusPill(p.status, p.configured);
         const pill = element("span", "status-pill", info.label);
         pill.dataset.tone = info.tone;
@@ -20042,7 +20055,30 @@
     seasonData = null;
   }
 
+  function clearDiagnostics() {
+    diagnosticsReqId += 1;
+    diagnosticsData = null;
+    lanTelemetryData = null;
+    seasonData = null;
+    diagnosticsProbed = false;
+    $("diag-loading").hidden = true;
+    if (diagnosticsProbing) {
+      diagnosticsProbing = false;
+      const probeBtn = $("diag-probe");
+      if (probeBtn) {
+        probeBtn.disabled = false;
+        probeBtn.removeAttribute("aria-busy");
+      }
+      setText($("diag-probe-label"), "Run live provider checks");
+    }
+    $("diag-content")?.replaceChildren();
+    $("diag-copy").disabled = true;
+    $("tab-diag-badge").hidden = true;
+    renderInlineAlert($("diag-error"), null);
+  }
+
   function clearPersonalViews(keepShare) {
+    clearDiagnostics();
     cancelReturnToRemote();
     hideToast();
     hideThrow();
@@ -20068,7 +20104,6 @@
     radar.writing = null;
     radar.dirty = false;
     if (setupSheet.open && activeSetupTab === "diagnostics") {
-      renderDiagnostics();
       loadDiagnostics();
     }
     playbackPrefs = profiles.id === "household" ? readCachedPlaybackPrefs() : { ...DEFAULT_PLAYBACK_PREFS };
@@ -20088,6 +20123,8 @@
   // state and reload visible lists while keeping profile editor, pending writes,
   // Watch Here, and playbackPrefs intact.
   function invalidatePolicyViews() {
+    clearDiagnostics();
+    if (setupSheet.open && activeSetupTab === "diagnostics") loadDiagnostics();
     resetPersonalCatalogViews(true);
     if (app.dataset.mode === "browse") loadBrowse();
     else if (profiles.id !== "guest") loadContinue({ refreshRadar: true });
@@ -20386,19 +20423,7 @@
     resetSourceForms();
     setupStatusReqId += 1;
     setupStatus = null;
-    diagnosticsReqId += 1;
-    diagnosticsData = null;
-    diagnosticsProbed = false;
-    if (diagnosticsProbing) {
-      diagnosticsProbing = false;
-      const probeBtn = $("diag-probe");
-      if (probeBtn) {
-        probeBtn.disabled = false;
-        probeBtn.removeAttribute("aria-busy");
-      }
-      setText($("diag-probe-label"), "Run live provider checks");
-    }
-    $("diag-content")?.replaceChildren();
+    clearDiagnostics();
     if (setupSheet?.open) {
       renderInlineAlert($("setup-error"), null);
       renderInlineAlert($("diag-error"), null);

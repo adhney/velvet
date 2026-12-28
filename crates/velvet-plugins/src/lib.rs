@@ -91,9 +91,9 @@ pub use transport::{
     OutboundResponse, ReqwestTransport, StreamError, StreamRequest, StreamResponse,
 };
 pub use v2::{
-    Abi, AccountHash, CacheAnswer, DebridCaps, DebridFailure, FileSelector, HashPage,
-    InventoryFile, MAX_ACCOUNT_HASHES_PER_PAGE, MAX_INVENTORY_FILES, MeterSnapshot, OP_NAMES,
-    ScrapeHints, SelectedFile, TorrentInventory, canonical_info_hash,
+    Abi, AccountHash, CacheAnswer, DebridCaps, DebridFailure, FetchFailure, FileSelector, HashPage,
+    HealthObserver, InventoryFile, MAX_ACCOUNT_HASHES_PER_PAGE, MAX_INVENTORY_FILES, MeterSnapshot,
+    OP_NAMES, ScrapeHints, SelectedFile, TorrentInventory, canonical_info_hash,
 };
 use v2::{CallContext, CallMode};
 
@@ -101,6 +101,9 @@ use v2::{CallContext, CallMode};
 pub const SCRAPE_TIMEOUT: Duration = Duration::from_secs(3);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Ignore scheduling jitter in the shared five-second phase. A quarter
+/// second lost to earlier batches or local queueing is material.
+const CACHE_CHECK_LOCAL_DELAY: Duration = Duration::from_millis(250);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Budget for a v2 `inspect` or one `account-hashes` page.
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -445,6 +448,10 @@ impl wit_http::Host for PluginState {
         tracing::debug!(plugin = %self.plugin_id, %method, host = url.host_str().unwrap_or(""), "plugin fetch");
         // Counted for the caller's budget settlement; v1 policy is unchanged.
         self.call.meter.dispatched_untagged();
+        let rd_availability = req.auth_slot.as_deref() == Some("realdebrid")
+            && url
+                .path()
+                .starts_with("/rest/1.0/torrents/instantAvailability/");
         let outbound = OutboundRequest {
             method,
             url,
@@ -463,8 +470,12 @@ impl wit_http::Host for PluginState {
         let send = transport::RESPONSE_OBSERVER.scope(self.call.meter.clone(), dispatched);
         let resp = match tokio::time::timeout(timeout + transport::TRANSPORT_GRACE, send).await {
             Ok(Ok(resp)) => resp,
-            Ok(Err(e)) => return Err(policy::redact_str(&e, needles)),
+            Ok(Err(e)) => {
+                self.call.meter.fail(FetchFailure::Transport);
+                return Err(policy::redact_str(&e, needles));
+            }
             Err(_) => {
+                self.call.meter.fail(FetchFailure::Timeout);
                 return Err(format!(
                     "request timed out after {} ms",
                     timeout.as_millis()
@@ -474,6 +485,9 @@ impl wit_http::Host for PluginState {
         // Observational for v1: the brain's backoff sees a 429 however the
         // guest words its error.
         self.call.meter.observe(resp.status, &resp.headers);
+        self.call
+            .meter
+            .body(resp.status, &resp.body, false, rd_availability);
         if resp.body.len() > MAX_RESPONSE_BYTES {
             return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
         }
@@ -510,6 +524,10 @@ impl wit_types::Host for PluginState {}
 
 #[derive(Clone)]
 enum PluginKind {
+    #[cfg(test)]
+    TestScraper,
+    #[cfg(test)]
+    TestCatalog,
     Catalog(catalog::CatalogPluginPre<PluginState>),
     Scraper(scraper::ScraperPluginPre<PluginState>),
     Debrid(debrid::DebridPluginPre<PluginState>),
@@ -527,6 +545,10 @@ enum PluginKind {
 impl PluginKind {
     fn world_roles(&self) -> &'static [&'static str] {
         match self {
+            #[cfg(test)]
+            PluginKind::TestScraper => &["scraper"],
+            #[cfg(test)]
+            PluginKind::TestCatalog => policy::CATALOG_ROLES,
             PluginKind::Catalog(_) | PluginKind::EvidenceV2(..) => policy::CATALOG_ROLES,
             PluginKind::Scraper(_) | PluginKind::ScraperV2(..) => &["scraper"],
             PluginKind::Debrid(_) | PluginKind::DebridV2(..) => policy::DEBRID_ROLES,
@@ -535,6 +557,8 @@ impl PluginKind {
 
     fn abi(&self) -> Abi {
         match self {
+            #[cfg(test)]
+            PluginKind::TestScraper | PluginKind::TestCatalog => Abi::V1,
             PluginKind::Catalog(_) | PluginKind::Scraper(_) | PluginKind::Debrid(_) => Abi::V1,
             PluginKind::EvidenceV2(..) | PluginKind::ScraperV2(..) | PluginKind::DebridV2(..) => {
                 Abi::V2
@@ -580,6 +604,11 @@ impl LoadedPlugin {
 /// Credential-dependent plugin routing, swapped atomically with secrets.
 #[derive(Default)]
 struct PluginRoutes {
+    /// Stamped under the context write lock so every route selection reads
+    /// the component and both generations in one snapshot.
+    provider_generation: u64,
+    /// Also covers catalogs and evidence providers, which do not affect playback.
+    health_generation: u64,
     plugins: Arc<[Arc<LoadedPlugin>]>,
     scrapers: Arc<[Arc<LoadedPlugin>]>,
     /// Configured catalog plugins, TMDb first.
@@ -595,26 +624,30 @@ struct PluginRoutes {
 impl PluginRoutes {
     /// Load order decides which provider wins. The filename participates in
     /// Radar's permit, and a replacement can keep its ID and version.
+    fn same_components(a: &[Arc<LoadedPlugin>], b: &[Arc<LoadedPlugin>]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.sha256 == b.sha256
+                    && a.info.id == b.info.id
+                    && a.info.path.file_name() == b.info.path.file_name()
+                    && a.allowed_hosts == b.allowed_hosts
+                    && match (&a.kind, &b.kind) {
+                        (PluginKind::DebridV2(_, x), PluginKind::DebridV2(_, y)) => x == y,
+                        (PluginKind::ScraperV2(_, x), PluginKind::ScraperV2(_, y)) => x == y,
+                        (PluginKind::EvidenceV2(_, x), PluginKind::EvidenceV2(_, y)) => x == y,
+                        _ => true,
+                    }
+            })
+    }
+
     fn same_sources(&self, other: &Self) -> bool {
-        fn same(a: &[Arc<LoadedPlugin>], b: &[Arc<LoadedPlugin>]) -> bool {
-            a.len() == b.len()
-                && a.iter().zip(b).all(|(a, b)| {
-                    a.sha256 == b.sha256
-                        && a.info.id == b.info.id
-                        && a.info.path.file_name() == b.info.path.file_name()
-                        && a.allowed_hosts == b.allowed_hosts
-                        && match (&a.kind, &b.kind) {
-                            (PluginKind::DebridV2(_, x), PluginKind::DebridV2(_, y)) => x == y,
-                            (PluginKind::ScraperV2(_, x), PluginKind::ScraperV2(_, y)) => x == y,
-                            _ => true,
-                        }
-                })
-        }
-        same(&self.scrapers, &other.scrapers) && same(&self.debrids, &other.debrids)
+        Self::same_components(&self.scrapers, &other.scrapers)
+            && Self::same_components(&self.debrids, &other.debrids)
     }
 }
 
 struct Inner {
+    observer: std::sync::OnceLock<Arc<dyn HealthObserver>>,
     /// The engine, its epoch ticker and compiled components, shared with
     /// this host's validation siblings.
     shared: Arc<EngineShared>,
@@ -951,10 +984,17 @@ impl Inner {
     fn store(
         &self,
         plugin_id: &str,
+        health_generation: u64,
         roles: Arc<Vec<String>>,
         allowed_hosts: Arc<Vec<String>>,
         call: CallContext,
     ) -> Store<PluginState> {
+        // Read the revision before the credential snapshot. Rotation between
+        // the two reads can only discard a sample, never revive an old one.
+        let observer = self
+            .observer
+            .get()
+            .map(|o| (o.clone(), o.revision(plugin_id)));
         let state = PluginState {
             plugin_id: plugin_id.to_string(),
             roles,
@@ -965,6 +1005,13 @@ impl Inner {
             radar: None,
             call,
         };
+        if let Some((observer, revision)) = observer {
+            let _ = state
+                .call
+                .meter
+                .observer
+                .set((observer, health_generation, revision));
+        }
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
         // Every guest lift (v1 and v2, import arguments and export results) is
@@ -985,18 +1032,20 @@ impl Inner {
         ))
     }
 
-    fn plugin_store(&self, plugin: &LoadedPlugin) -> Store<PluginState> {
-        self.plugin_store_with(plugin, CallMode::Standard, None)
+    fn plugin_store(&self, plugin: &LoadedPlugin, health_generation: u64) -> Store<PluginState> {
+        self.plugin_store_with(plugin, health_generation, CallMode::Standard, None)
     }
 
     fn plugin_store_with(
         &self,
         plugin: &LoadedPlugin,
+        health_generation: u64,
         mode: CallMode,
         allowance: Option<u32>,
     ) -> Store<PluginState> {
         self.store(
             &plugin.info.id,
+            health_generation,
             plugin.roles.clone(),
             plugin.allowed_hosts.clone(),
             plugin.call(mode, allowance),
@@ -1038,6 +1087,8 @@ impl Inner {
         let plugin_ids: HashSet<String> = plugins.iter().map(|p| p.info.id.clone()).collect();
         let addons = addons::resolve_addons(&secrets.addons, &plugin_ids);
         PluginRoutes {
+            provider_generation: 0,
+            health_generation: 0,
             plugins,
             scrapers: scrapers.into(),
             catalogs: catalogs.into(),
@@ -1048,6 +1099,13 @@ impl Inner {
     }
 
     fn publish_routes(&self, mut routes: PluginRoutes, ctx: &HostContext) {
+        let previous = self.routes();
+        routes.provider_generation = ctx.generation;
+        // All callers hold the context write lock. Even a same-ID replacement
+        // outside the playback routes must fence calls selected before the swap.
+        let changed = previous.provider_generation != ctx.generation
+            || !PluginRoutes::same_components(&previous.plugins, &routes.plugins);
+        routes.health_generation = previous.health_generation + u64::from(changed);
         // Every addon that stays as it was keeps its incarnation; one that
         // is new, re-added, re-pointed or re-scoped gets a number never
         // used before. Held until the routes are live.
@@ -1278,7 +1336,7 @@ impl Inner {
             // streams are still offered and still play.
             Err(failure) => {
                 let error = failure.error;
-                tracing::info!(addon = %addon.id, reason = %error, "addon playback link did not resolve");
+                tracing::info!(reason = %error, "addon playback link did not resolve");
                 // A cool-down or a spent budget is the brain's own answer:
                 // counting it would extend the very limit that produced it.
                 if !failure.local {
@@ -1365,7 +1423,7 @@ impl Inner {
         match classified {
             // Checked before it is kept or returned.
             addons::Classified::Direct(target) if self.target_leaks(admitted, &target) => {
-                tracing::warn!(addon = %addon.id, "addon playback target carries a configured credential; refused");
+                tracing::warn!("addon playback target carries a configured credential; refused");
                 Err(PlaybackError::LeaksSecret.into())
             }
             addons::Classified::Direct(target) => Ok(addons::Played::Direct(target)),
@@ -1383,7 +1441,7 @@ impl Inner {
                 if served.via != addons::ServedVia::CdnRedirect
                     && relay::refused_engine_torrent(addon, &entry.url, &served.target) =>
             {
-                tracing::info!(addon = %addon.id, "addon would stream a torrent from its own engine; refused");
+                tracing::info!("addon would stream a torrent from its own engine; refused");
                 Err(PlaybackError::P2pRefused.into())
             }
             // Only the brain can play this, by relaying it: its link is a
@@ -1421,6 +1479,92 @@ fn v2_resolve_allowance(provider: &str) -> u32 {
     }
 }
 
+/// Only a guest's own miss can retire cache truth. The host may prefix its
+/// id and the guest may repeat it as a slug (e.g. realdebrid: real-debrid).
+pub fn is_definitive_miss(provider: &str, message: &str) -> bool {
+    let rest = message.trim();
+    let rest = rest.strip_prefix("debrid resolve failed: ").unwrap_or(rest);
+    let Some(guest) = rest
+        .strip_prefix(provider)
+        .and_then(|s| s.strip_prefix(": "))
+    else {
+        return false;
+    };
+    let reason = match guest.split_once(": ") {
+        Some((slug, reason)) if slug.replace(['-', '_'], "").eq_ignore_ascii_case(provider) => {
+            reason
+        }
+        _ => guest,
+    };
+    // Unknown status text may be an upstream failure, not a cache answer.
+    matches!(
+        reason.to_ascii_lowercase().as_str(),
+        "not cached"
+            | "torrent is not cached"
+            | "torrent is not cached (status: magnet_conversion)"
+            | "torrent is not cached (status: waiting_files_selection)"
+            | "torrent is not cached (status: queued)"
+            | "torrent is not cached (status: downloading)"
+    )
+}
+
+fn v1_resolve_failure(provider: &str, message: String) -> DebridFailure {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower.contains("too many requests")
+    {
+        DebridFailure::RateLimited {
+            retry_after: retry_after_from_message(&message),
+        }
+    } else if [
+        "http 401",
+        "unauthorized",
+        "authentication failed",
+        "auth failed",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        DebridFailure::AuthFailed
+    } else if lower.contains("http ") || lower.contains("quota") || lower.contains("monthly limit")
+    {
+        DebridFailure::Upstream(cap_str(message))
+    } else if lower.contains("no file matches") {
+        DebridFailure::NoMatchingFile
+    } else if matches!(lower.trim(), "not cached" | "torrent is not cached")
+        || is_definitive_miss(provider, &message)
+    {
+        DebridFailure::NotCached
+    } else {
+        DebridFailure::Upstream(cap_str(message))
+    }
+}
+
+fn normalize_cache_answer(
+    answer: Result<Vec<CacheAnswer>, DebridFailure>,
+    observed: MeterSnapshot,
+    count: usize,
+) -> Result<Vec<CacheAnswer>, DebridFailure> {
+    match answer {
+        _ if observed.unavailable => Ok(vec![CacheAnswer::Unknown; count]),
+        Ok(_)
+            if !observed.rate_limited
+                && observed.status != 0
+                && !(200..300).contains(&observed.status) =>
+        {
+            Err(DebridFailure::Host("unexpected cache response".into()))
+        }
+        Ok(answers) if answers.len() != count => Err(DebridFailure::Host(format!(
+            "returned {} answers for {} hashes",
+            answers.len(),
+            count
+        ))),
+        other => other,
+    }
+}
+
 /// One linear memory per store makes `MAX_PLUGIN_MEMORY` a true total cap.
 fn plugin_store_limits() -> StoreLimits {
     StoreLimitsBuilder::new()
@@ -1432,25 +1576,72 @@ fn plugin_store_limits() -> StoreLimits {
         .build()
 }
 
-/// Run `fut` with a deadline, flattening timeout + plugin errors into one
-/// string. The guest-call permit is acquired inside the deadline so a queued
-/// call cannot wait forever; the epoch ticker runs while the call is active.
+#[derive(Clone, Copy)]
+struct CallDeadline {
+    at: tokio::time::Instant,
+    limit: Duration,
+    shortened_slice: bool,
+}
+impl CallDeadline {
+    fn cache_check(phase_end: tokio::time::Instant) -> Self {
+        let mut deadline = Self::from(CACHE_CHECK_TIMEOUT);
+        deadline.shortened_slice =
+            deadline.at.saturating_duration_since(phase_end) >= CACHE_CHECK_LOCAL_DELAY;
+        deadline.at = deadline.at.min(phase_end);
+        deadline
+    }
+}
+impl From<Duration> for CallDeadline {
+    fn from(limit: Duration) -> Self {
+        Self {
+            at: tokio::time::Instant::now() + limit,
+            limit,
+            shortened_slice: false,
+        }
+    }
+}
+
 async fn with_timeout<T>(
     inner: &Inner,
     plugin_id: &str,
-    limit: Duration,
+    deadline: impl Into<CallDeadline>,
+    meter: Arc<v2::CallMeter>,
     fut: impl Future<Output = wasmtime::Result<Result<T, String>>>,
 ) -> Result<T, String> {
+    let CallDeadline {
+        at,
+        limit,
+        shortened_slice,
+    } = deadline.into();
+    let mut truncated = shortened_slice;
     let guarded = async {
+        let queued = tokio::time::Instant::now();
         let _permit = inner
             .call_permits
             .acquire()
             .await
             .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        let now = tokio::time::Instant::now();
+        if now >= at {
+            return std::future::pending().await;
+        }
+        // Ignore ordinary scheduling jitter. Only material local contention
+        // should excuse an otherwise full cache-check timeout.
+        truncated |= meter.cache_check.load(Ordering::Relaxed)
+            && now.duration_since(queued) >= CACHE_CHECK_LOCAL_DELAY;
         let _active = inner.ticker.enter();
         fut.await
     };
-    match tokio::time::timeout(limit, guarded).await {
+    let result = tokio::time::timeout_at(at, guarded).await;
+    if result.is_err() {
+        meter.fail(if meter.requests() == 0 || truncated {
+            FetchFailure::Busy
+        } else {
+            FetchFailure::Timeout
+        });
+    }
+    meter.finish(plugin_id, true);
+    match result {
         Ok(Ok(Ok(v))) => Ok(v),
         Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {}", inner.redact_error(e))),
         Ok(Err(trap)) => Err(format!(
@@ -1495,13 +1686,21 @@ async fn with_exec_timeout<T>(
     inner: &Inner,
     plugin_id: &str,
     limit: Duration,
+    meter: Arc<v2::CallMeter>,
     fut: impl Future<Output = wasmtime::Result<Result<T, String>>>,
 ) -> Result<T, String> {
     let run = async {
         let _active = inner.ticker.enter();
         fut.await
     };
-    match exec_after_permit(&inner.call_permits, RESOLVE_QUEUE_WAIT, limit, run).await {
+    let result = exec_after_permit(&inner.call_permits, RESOLVE_QUEUE_WAIT, limit, run).await;
+    match result {
+        Err(Exec::Busy) => meter.fail(FetchFailure::Busy),
+        Err(Exec::TimedOut) => meter.fail(FetchFailure::Timeout),
+        _ => {}
+    }
+    // Resolve callers publish once the guest result has been interpreted.
+    match result {
         Ok(Ok(Ok(v))) => Ok(v),
         Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {}", inner.redact_error(e))),
         Ok(Err(trap)) => Err(format!(
@@ -1622,6 +1821,14 @@ impl PluginHost {
     /// observations are only valid for the generation they were made under.
     pub fn provider_generation(&self) -> u64 {
         self.inner.context().generation
+    }
+
+    /// Keep a passive observation's generation current through publication.
+    /// The guard excludes route reloads and credential changes. Drop it before
+    /// awaiting or calling back into the host.
+    pub fn guard_health_generation(&self, generation: u64) -> Option<impl Drop + '_> {
+        let ctx = self.inner.ctx.read().unwrap();
+        (self.inner.routes().health_generation == generation).then_some(ctx)
     }
 
     pub fn secrets_snapshot(&self) -> SecretConfig {
@@ -1789,6 +1996,7 @@ impl PluginHost {
         })));
 
         let inner = Inner {
+            observer: Default::default(),
             shared,
             engine,
             ctx,
@@ -2051,6 +2259,10 @@ impl PluginHost {
         Ok(infos)
     }
 
+    pub fn observe_health(&self, observer: Arc<dyn HealthObserver>) {
+        let _ = self.inner.observer.set(observer);
+    }
+
     pub fn loaded_plugins(&self) -> Vec<LoadedPluginInfo> {
         self.inner
             .routes()
@@ -2080,7 +2292,8 @@ impl PluginHost {
     /// prefix (`"trakt/trending_movies"`); otherwise catalog plugins are tried
     /// in priority order (TMDb first) and the first non-empty result wins.
     pub async fn fetch_feed(&self, feed: &str, page: u32) -> Result<Vec<MediaItem>> {
-        let catalogs = self.catalogs();
+        let routes = self.inner.routes();
+        let catalogs = &routes.catalogs;
         let (targets, feed_name) = match feed.split_once('/') {
             Some((id, rest)) => {
                 let p = catalogs
@@ -2097,7 +2310,10 @@ impl PluginHost {
         let mut errors = Vec::new();
         let mut any_ok = false;
         for plugin in targets {
-            match self.call_feed(plugin, feed_name, page).await {
+            match self
+                .call_feed(plugin, routes.health_generation, feed_name, page)
+                .await
+            {
                 Ok(items) if !items.is_empty() => return Ok(items),
                 Ok(_) => any_ok = true,
                 Err(e) => errors.push(e),
@@ -2113,19 +2329,26 @@ impl PluginHost {
     async fn call_feed(
         &self,
         plugin: &LoadedPlugin,
+        health_generation: u64,
         feed: &str,
         page: u32,
     ) -> Result<Vec<MediaItem>, String> {
         let PluginKind::Catalog(pre) = &plugin.kind else {
             return Err("not a catalog plugin".into());
         };
-        let mut store = self.inner.plugin_store(plugin);
-        let items = with_timeout(&self.inner, &plugin.info.id, CATALOG_TIMEOUT, async {
-            let inst = pre.instantiate_async(&mut store).await?;
-            inst.velvet_provider_catalog_provider()
-                .call_fetch_feed(&mut store, feed, page)
-                .await
-        })
+        let mut store = self.inner.plugin_store(plugin, health_generation);
+        let items = with_timeout(
+            &self.inner,
+            &plugin.info.id,
+            CATALOG_TIMEOUT,
+            store.data().call.meter.clone(),
+            async {
+                let inst = pre.instantiate_async(&mut store).await?;
+                inst.velvet_provider_catalog_provider()
+                    .call_fetch_feed(&mut store, feed, page)
+                    .await
+            },
+        )
         .await?;
         Ok(items
             .into_iter()
@@ -2141,7 +2364,8 @@ impl PluginHost {
     async fn fan_out<T, F, Fut>(
         &self,
         plugins: &[Arc<LoadedPlugin>],
-        timeout: Duration,
+        health_generation: u64,
+        deadline: impl Into<CallDeadline>,
         (mode, allowance): (CallMode, Option<u32>),
         call: F,
     ) -> Vec<FanOut<T>>
@@ -2150,16 +2374,18 @@ impl PluginHost {
         F: Fn(Arc<LoadedPlugin>, Store<PluginState>) -> Fut + Send + Sync + Clone + 'static,
         Fut: std::future::Future<Output = wasmtime::Result<Result<T, String>>> + Send + 'static,
     {
+        let deadline = deadline.into();
         let mut set = JoinSet::new();
         for (order, plugin) in plugins.iter().cloned().enumerate() {
             let inner = self.inner.clone();
             let call = call.clone();
             set.spawn(async move {
                 let started = std::time::Instant::now();
-                let store = inner.plugin_store_with(&plugin, mode, allowance);
+                let store = inner.plugin_store_with(&plugin, health_generation, mode, allowance);
                 let meter = store.data().call.meter.clone();
                 let id = plugin.info.id.clone();
-                let result = with_timeout(&inner, &id, timeout, call(plugin, store)).await;
+                let result =
+                    with_timeout(&inner, &id, deadline, meter.clone(), call(plugin, store)).await;
                 (
                     order,
                     FanOut {
@@ -2193,7 +2419,8 @@ impl PluginHost {
     /// Search every configured catalog plugin in parallel; TMDb results first,
     /// duplicates (same kind + TMDb/IMDb id) merged.
     pub async fn search(&self, query: &str, kind: Option<MediaKind>) -> Result<Vec<MediaItem>> {
-        let catalogs = self.catalogs();
+        let routes = self.inner.routes();
+        let catalogs = &routes.catalogs;
         if catalogs.is_empty() {
             bail!("no configured catalog plugins loaded");
         }
@@ -2201,7 +2428,8 @@ impl PluginHost {
         let query = Arc::<str>::from(query);
         let outcomes = self
             .fan_out(
-                &catalogs,
+                catalogs,
+                routes.health_generation,
                 CATALOG_TIMEOUT,
                 (CallMode::Standard, None),
                 move |plugin, mut store| {
@@ -2279,13 +2507,15 @@ impl PluginHost {
         let request_ctx = self.inner.context();
         let wasm = self.scrape_builtins(target, None);
         let custom = self.scrape_addons(target);
-        let ((mut outcomes, _), (custom, addon_ctx)) = tokio::join!(wasm, custom);
+        let ((mut outcomes, incomplete), (custom, addon_ctx)) = tokio::join!(wasm, custom);
         outcomes.extend(custom);
         // Client-visible text is scrubbed against the credentials in force
         // when the scrape began and now: an addon can echo its own config
         // into a stream title or filename.
         let current = self.inner.context();
-        merge_scrape_outcomes(outcomes, &[&request_ctx, &addon_ctx, &current])
+        let mut result = merge_scrape_outcomes(outcomes, &[&request_ctx, &addon_ctx, &current]);
+        result.incomplete |= incomplete;
+        result
     }
 
     async fn scrape_builtins(
@@ -2300,9 +2530,9 @@ impl PluginHost {
             || target.relative_episode.is_some()
             || target.absolute_episode.is_some();
         let is_anime_target = target.is_anime_target();
+        let routes = self.inner.routes();
         let mut builtin: Vec<Arc<LoadedPlugin>> = if self.builtin_scrapers_enabled() {
-            self.inner
-                .routes()
+            routes
                 .scrapers
                 .iter()
                 .filter(|p| {
@@ -2337,9 +2567,11 @@ impl PluginHost {
         if radar.is_some() {
             builtin.retain(|plugin| !self.inner.radar_cooldowns.active(&plugin.info.id));
         }
+        let planned = radar.is_some();
         let fetched = self
             .fan_out(
                 &builtin,
+                routes.health_generation,
                 SCRAPE_TIMEOUT,
                 (CallMode::Standard, None),
                 move |plugin, mut store| {
@@ -2410,14 +2642,21 @@ impl PluginHost {
                 },
             )
             .await;
+        let incomplete = fetched
+            .iter()
+            .any(|o| o.meter.failure.is_some() || (!planned && o.meter.refused > 0));
         let outcomes = fetched
             .into_iter()
             .map(|o| {
                 self.inner.radar_cooldowns.observe(&o.id, o.meter);
+                if o.result.is_err() {
+                    // Guest error strings can contain arbitrary upstream bodies.
+                    tracing::warn!(cause = ?o.meter.failure, "scraper failed");
+                }
                 (o.id, o.elapsed_ms, o.result)
             })
             .collect();
-        (outcomes, total != builtin.len())
+        (outcomes, incomplete || total != builtin.len())
     }
 
     /// Scrape every configured custom addon concurrently, each under its own
@@ -2427,9 +2666,10 @@ impl PluginHost {
     async fn scrape_addons(&self, target: &ScrapeTarget) -> (Vec<ScrapeOutcome>, Arc<HostContext>) {
         // One consistent snapshot: the addon URLs requested and the
         // credentials they belong to (the order `update_secrets` writes).
-        let (addons, addon_ctx) = {
+        let (addons, health_generation, addon_ctx) = {
             let ctx = self.inner.ctx.read().unwrap();
-            (self.inner.routes().addons.clone(), ctx.clone())
+            let routes = self.inner.routes();
+            (routes.addons.clone(), routes.health_generation, ctx.clone())
         };
         if addons.is_empty() {
             return (Vec::new(), addon_ctx);
@@ -2458,6 +2698,15 @@ impl PluginHost {
                 let started = std::time::Instant::now();
                 // Waiting for a cold manifest (bounded, non-IMDb targets only)
                 // and for a permit counts against the addon's own budget.
+                let meter = Arc::new(v2::CallMeter::default());
+                let public = addon.scope == NetworkScope::Public;
+                if public && let Some(observer) = inner.observer.get() {
+                    let _ = meter.observer.set((
+                        observer.clone(),
+                        health_generation,
+                        observer.revision(&addon.id),
+                    ));
+                }
                 let scrape = async {
                     let cold = candidates.cold_policy(addon.timeout);
                     let caps = addon_caps::caps_for(&caps, &addon, &transport, cold).await;
@@ -2465,13 +2714,17 @@ impl PluginHost {
                         .for_streams(caps.as_deref())
                         .ok_or(AddonError::MissingId)?;
                     let _permit = permits.acquire().await.map_err(|_| AddonError::Network)?;
+                    meter.dispatched_untagged();
                     let tmdb_numbered = remapped && pair.target.id.starts_with("tmdb:");
                     // What the addon itself calls this title or episode.
                     let title: Arc<str> =
                         Arc::from(format!("{}/{}", pair.target.kind, pair.target.id));
                     Ok((
-                        addon
-                            .scrape(transport.as_ref(), &pair.target, pair.episode)
+                        transport::RESPONSE_OBSERVER
+                            .scope(
+                                meter.clone(),
+                                addon.scrape(transport.as_ref(), &pair.target, pair.episode),
+                            )
                             .await?,
                         tmdb_numbered,
                         title,
@@ -2481,6 +2734,14 @@ impl PluginHost {
                     Ok(res) => res,
                     Err(_) => Err(AddonError::Timeout(addon.timeout.as_millis() as u64)),
                 }
+                .inspect_err(|err| match err {
+                    AddonError::Timeout(_) if meter.requests() > 0 => {
+                        meter.fail(FetchFailure::Timeout)
+                    }
+                    AddonError::InvalidResponse => meter.fail(FetchFailure::Malformed),
+                    AddonError::Network => meter.fail(FetchFailure::Transport),
+                    _ => {}
+                })
                 .map(|(found, tmdb_numbered, title)| {
                     let mut out: Vec<Scraped> = found
                         .torrents
@@ -2516,7 +2777,18 @@ impl PluginHost {
                     drop(tickets);
                     out
                 })
-                .map_err(|e| format!("{}: {e}", addon.id));
+                .or_else(|e| match e {
+                    AddonError::MissingId | AddonError::NeedsEpisode => Ok(Vec::new()),
+                    _ => {
+                        // AddonError is a closed set of fixed text and numeric
+                        // status/duration values. Never log a URL or response body.
+                        tracing::warn!(addon_index = order, error = %e, "scraper failed");
+                        Err("addon lookup failed".to_string())
+                    }
+                });
+                if meter.requests() > 0 {
+                    meter.finish(&addon.id, public);
+                }
                 (
                     order,
                     addon.id.clone(),
@@ -2905,7 +3177,7 @@ impl PluginHost {
         let target = match found {
             Found::Direct(target) => target,
             Found::Relay(relay, hold) => {
-                tracing::debug!(addon = %addon.id, "addon playback link resolved to a relay");
+                tracing::debug!("addon playback link resolved to a relay");
                 return Ok(AddonPlayback::Relay(relay, hold));
             }
         };
@@ -2919,12 +3191,12 @@ impl PluginHost {
             {
                 *play = addons::TicketPlay::Idle;
             }
-            tracing::warn!(addon = %addon.id, "addon playback target carries a configured credential; refused");
+            tracing::warn!("addon playback target carries a configured credential; refused");
             return Err(PlaybackError::LeaksSecret);
         }
         // The filename is scrubbed with the same pair.
         let current = self.inner.context();
-        tracing::debug!(addon = %addon.id, "addon playback link resolved");
+        tracing::debug!("addon playback link resolved");
         Ok(AddonPlayback::Direct(ResolvedPlayback::direct(
             target.to_string(),
             Vec::new(),
@@ -3360,17 +3632,11 @@ fn merge_scrape_outcomes(
     let mut fused_hints: HashMap<String, ScrapeHints> = HashMap::new();
     let mut index: HashMap<(String, Option<u32>), usize> = HashMap::new();
     for (plugin_id, elapsed_ms, outcome) in outcomes {
-        tracing::debug!(
-            plugin = %plugin_id,
-            elapsed_ms,
-            ok = outcome.is_ok(),
-            "scrape finished"
-        );
+        tracing::debug!(elapsed_ms, ok = outcome.is_ok(), "scrape finished");
         let streams = match outcome {
             Ok(s) => s,
-            Err(e) => {
+            Err(_) => {
                 incomplete = true;
-                tracing::warn!(plugin = %plugin_id, error = %e, "scraper failed");
                 continue;
             }
         };
@@ -3413,7 +3679,7 @@ fn merge_scrape_outcomes(
                 || hash_folds_a_secret
                 || reveals(scraped.raw.direct_url.as_deref())
             {
-                tracing::warn!(plugin = %plugin_id, "stream dropped: its hash or URL carries a configured credential");
+                tracing::warn!("stream dropped: its hash or URL carries a configured credential");
                 continue;
             }
             let tmdb_numbered = scraped.tmdb_numbered;
@@ -3627,6 +3893,30 @@ impl PluginHost {
         providers: Option<&[String]>,
         info_hashes: &[String],
     ) -> DebridCacheCheck {
+        self.check_debrid_cache_deadline(providers, info_hashes, CACHE_CHECK_TIMEOUT.into())
+            .await
+    }
+
+    pub async fn check_debrid_cache_until(
+        &self,
+        providers: Option<&[String]>,
+        info_hashes: &[String],
+        deadline: tokio::time::Instant,
+    ) -> DebridCacheCheck {
+        self.check_debrid_cache_deadline(
+            providers,
+            info_hashes,
+            CallDeadline::cache_check(deadline),
+        )
+        .await
+    }
+
+    async fn check_debrid_cache_deadline(
+        &self,
+        providers: Option<&[String]>,
+        info_hashes: &[String],
+        deadline: CallDeadline,
+    ) -> DebridCacheCheck {
         let mut check = DebridCacheCheck::default();
         for h in info_hashes {
             // Keys keep the caller's (lowercased) spelling, the one persisted
@@ -3641,8 +3931,9 @@ impl PluginHost {
             return check;
         }
         let hashes = Arc::new(check.hashes.clone());
-        let debrids: Vec<Arc<LoadedPlugin>> = self
-            .debrids()
+        let routes = self.inner.routes();
+        let debrids: Vec<Arc<LoadedPlugin>> = routes
+            .debrids
             .iter()
             .filter(|p| providers.is_none_or(|ids| ids.iter().any(|id| id == &p.info.id)))
             .cloned()
@@ -3652,10 +3943,17 @@ impl PluginHost {
         let outcomes = self
             .fan_out(
                 &debrids,
-                CACHE_CHECK_TIMEOUT,
+                routes.health_generation,
+                deadline,
                 (CallMode::ReadOnly, Some(allowance)),
                 move |plugin, mut store| {
                     let hashes = hashes.clone();
+                    store
+                        .data()
+                        .call
+                        .meter
+                        .cache_check
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     // The store's own credential snapshot scrubs its errors.
                     let needles = store.data().ctx.redactions.clone();
                     async move {
@@ -3697,23 +3995,22 @@ impl PluginHost {
                             }
                             _ => unreachable!("only debrid plugins are routed here"),
                         };
+                        let meter = &store.data().call.meter;
+                        let observed = meter.snapshot();
+                        let answer = normalize_cache_answer(answer, observed, hashes.len());
+                        if let Err(err) = &answer {
+                            meter.guest_failure(err);
+                        }
                         Ok(Ok(answer))
                     }
                 },
             )
             .await;
-        let expected = check.hashes.len();
         for outcome in outcomes {
             check.meters.push((outcome.id.clone(), outcome.meter));
-            let answer = match outcome.result {
-                Ok(Ok(answers)) if answers.len() == expected => Ok(answers),
-                Ok(Ok(answers)) => Err(DebridFailure::Host(format!(
-                    "returned {} answers for {expected} hashes",
-                    answers.len()
-                ))),
-                Ok(Err(failure)) => Err(failure),
-                Err(host) => Err(DebridFailure::Host(host)),
-            };
+            let answer = outcome
+                .result
+                .unwrap_or_else(|host| Err(DebridFailure::Host(host)));
             check.outcomes.push((outcome.id, answer));
         }
         check
@@ -3785,10 +4082,9 @@ impl PluginHost {
         else {
             bail!("invalid info hash '{info_hash}'");
         };
-        let debrids = self.debrids();
+        let routes = self.inner.routes();
         let candidates: Vec<Arc<LoadedPlugin>> = match debrid_id {
             Some(id) => {
-                let routes = self.inner.routes();
                 let p = routes
                     .plugins
                     .iter()
@@ -3799,7 +4095,7 @@ impl PluginHost {
                 }
                 vec![p.clone()]
             }
-            None => debrids.to_vec(),
+            None => routes.debrids.to_vec(),
         };
         if candidates.is_empty() {
             bail!("no configured debrid plugins loaded");
@@ -3809,17 +4105,27 @@ impl PluginHost {
         for plugin in &candidates {
             match &plugin.kind {
                 PluginKind::Debrid(pre) => {
-                    let mut store = self.inner.plugin_store(plugin);
+                    let mut store = self.inner.plugin_store(plugin, routes.health_generation);
                     *generation = store.data().ctx.generation;
-                    let res =
-                        with_exec_timeout(&self.inner, &plugin.info.id, RESOLVE_TIMEOUT, async {
+                    let res = with_exec_timeout(
+                        &self.inner,
+                        &plugin.info.id,
+                        RESOLVE_TIMEOUT,
+                        store.data().call.meter.clone(),
+                        async {
                             let inst = pre.instantiate_async(&mut store).await?;
                             inst.velvet_provider_debrid_provider()
                                 .call_resolve(&mut store, &spelled, file_idx, season, episode)
                                 .await
-                        })
-                        .await;
-                    meter.absorb(&store.data().call.meter.snapshot());
+                        },
+                    )
+                    .await;
+                    let call = &store.data().call.meter;
+                    if let Err(message) = &res {
+                        call.guest_failure(&v1_resolve_failure(&plugin.info.id, message.clone()));
+                    }
+                    call.finish(&plugin.info.id, true);
+                    meter.absorb(&call.snapshot());
                     match res {
                         Ok(stream) if valid_direct_url(&stream.direct_url) => {
                             return Ok(ResolvedPlayback::direct(
@@ -3847,7 +4153,13 @@ impl PluginHost {
                 }
                 PluginKind::DebridV2(..) => {
                     let mut outcome = self
-                        .resolve_v2(plugin, &hash, &selector, CallMode::Mutating)
+                        .resolve_v2(
+                            plugin,
+                            routes.health_generation,
+                            &hash,
+                            &selector,
+                            CallMode::Mutating,
+                        )
                         .await;
                     meter.absorb(&outcome.meter);
                     *generation = outcome.generation;
@@ -3879,7 +4191,8 @@ impl PluginHost {
         info_hash: &str,
         selector: &FileSelector,
     ) -> DebridResolveOutcome {
-        let generation = self.provider_generation();
+        let routes = self.inner.routes();
+        let generation = routes.provider_generation;
         let failed = |failure| DebridResolveOutcome {
             result: Err(failure),
             meter: MeterSnapshot::default(),
@@ -3889,8 +4202,8 @@ impl PluginHost {
         let Some(hash) = canonical_info_hash(info_hash) else {
             return failed(DebridFailure::Host("invalid info hash".into()));
         };
-        let Some(plugin) = self
-            .debrids()
+        let Some(plugin) = routes
+            .debrids
             .iter()
             .find(|p| p.info.id == provider)
             .cloned()
@@ -3904,7 +4217,13 @@ impl PluginHost {
         let (file_idx, season, episode) = match (&plugin.kind, selector) {
             (PluginKind::DebridV2(..), _) => {
                 return self
-                    .resolve_v2(&plugin, &hash, selector, CallMode::Mutating)
+                    .resolve_v2(
+                        &plugin,
+                        routes.health_generation,
+                        &hash,
+                        selector,
+                        CallMode::Mutating,
+                    )
                     .await;
             }
             (_, FileSelector::Exact { .. }) => return failed(DebridFailure::Unsupported),
@@ -3924,7 +4243,7 @@ impl PluginHost {
         DebridResolveOutcome {
             result: metered
                 .result
-                .map_err(|e| DebridFailure::Upstream(cap_str(format!("{e:#}")))),
+                .map_err(|e| v1_resolve_failure(provider, format!("{e:#}"))),
             meter: metered.meter,
             generation: metered.generation,
             cleanup: None,
@@ -3945,14 +4264,21 @@ impl PluginHost {
         info_hash: &str,
         selector: &FileSelector,
     ) -> DebridResolveOutcome {
+        let routes = self.inner.routes();
         if let Some(hash) = canonical_info_hash(info_hash)
-            && let Some(plugin) = self
-                .debrids()
+            && let Some(plugin) = routes
+                .debrids
                 .iter()
                 .find(|p| p.info.id == provider && matches!(p.kind, PluginKind::DebridV2(..)))
         {
             return self
-                .resolve_v2(plugin, &hash, selector, CallMode::ExistingPlayback)
+                .resolve_v2(
+                    plugin,
+                    routes.health_generation,
+                    &hash,
+                    selector,
+                    CallMode::ExistingPlayback,
+                )
                 .await;
         }
         DebridResolveOutcome {
@@ -3966,6 +4292,7 @@ impl PluginHost {
     async fn resolve_v2(
         &self,
         plugin: &LoadedPlugin,
+        health_generation: u64,
         hash: &str,
         selector: &FileSelector,
         mode: CallMode,
@@ -3974,9 +4301,12 @@ impl PluginHost {
         // very call runs with: a rotation between the lookup and the store
         // can never hand one account's ref to another account's key.
         let id = plugin.info.id.as_str();
-        let mut store = self
-            .inner
-            .plugin_store_with(plugin, mode, Some(v2_resolve_allowance(id)));
+        let mut store = self.inner.plugin_store_with(
+            plugin,
+            health_generation,
+            mode,
+            Some(v2_resolve_allowance(id)),
+        );
         let generation = store.data().ctx.generation;
         let failed = |failure| DebridResolveOutcome {
             result: Err(failure),
@@ -4027,14 +4357,20 @@ impl PluginHost {
         } else {
             None
         };
-        let res = with_exec_timeout(&self.inner, id, RESOLVE_TIMEOUT, async {
-            let inst = pre.instantiate_async(&mut store).await?;
-            let answer = inst
-                .velvet_provider_debrid_provider()
-                .call_resolve(&mut store, hash, &wit_selector, account_ref.as_deref())
-                .await?;
-            Ok(Ok(answer))
-        })
+        let res = with_exec_timeout(
+            &self.inner,
+            id,
+            RESOLVE_TIMEOUT,
+            store.data().call.meter.clone(),
+            async {
+                let inst = pre.instantiate_async(&mut store).await?;
+                let answer = inst
+                    .velvet_provider_debrid_provider()
+                    .call_resolve(&mut store, hash, &wit_selector, account_ref.as_deref())
+                    .await?;
+                Ok(Ok(answer))
+            },
+        )
         .await;
         enum PendingResolve {
             Ready(ResolvedPlayback),
@@ -4245,6 +4581,10 @@ impl PluginHost {
         // takes the add flow instead. A rate limit says nothing about the
         // ref, and neither does a call that never sent a request (refused
         // while queueing).
+        if let Err(failure) = &result {
+            meter.guest_failure(failure);
+        }
+        meter.finish(id, true);
         let sent = meter.snapshot();
         if let Err(failure) = &result
             && account_ref.is_some()
@@ -4280,8 +4620,9 @@ impl PluginHost {
                 MeterSnapshot::default(),
             );
         };
-        let Some(plugin) = self
-            .debrids()
+        let routes = self.inner.routes();
+        let Some(plugin) = routes
+            .debrids
             .iter()
             .find(|p| p.info.id == provider)
             .cloned()
@@ -4299,22 +4640,36 @@ impl PluginHost {
         if !caps.inspect {
             return (Err(DebridFailure::Unsupported), MeterSnapshot::default());
         }
-        let mut store =
-            self.inner
-                .plugin_store_with(&plugin, CallMode::ReadOnly, Some(INSPECT_ALLOWANCE));
+        let mut store = self.inner.plugin_store_with(
+            &plugin,
+            routes.health_generation,
+            CallMode::ReadOnly,
+            Some(INSPECT_ALLOWANCE),
+        );
         let meter = store.data().call.meter.clone();
         let needles = store.data().ctx.redactions.clone();
-        let res = with_timeout(&self.inner, provider, INSPECT_TIMEOUT, async {
-            let inst = pre.instantiate_async(&mut store).await?;
-            Ok(Ok(inst
-                .velvet_provider_debrid_provider()
-                .call_inspect(&mut store, &hash)
-                .await?))
-        })
+        let res = with_timeout(
+            &self.inner,
+            provider,
+            INSPECT_TIMEOUT,
+            meter.clone(),
+            async {
+                let inst = pre.instantiate_async(&mut store).await?;
+                let answer = inst
+                    .velvet_provider_debrid_provider()
+                    .call_inspect(&mut store, &hash)
+                    .await?
+                    .map_err(|e| DebridFailure::from_wit(e, &needles, meter.retry_after()));
+                if let Err(error) = &answer {
+                    meter.guest_failure(error);
+                }
+                Ok(Ok(answer))
+            },
+        )
         .await;
         let result = match res {
             Ok(Ok(inv)) => Ok(TorrentInventory::from_wit(inv)),
-            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles, meter.retry_after())),
+            Ok(Err(e)) => Err(e),
             Err(host) => Err(DebridFailure::Host(host)),
         };
         (result, meter.snapshot())
@@ -4338,8 +4693,9 @@ impl PluginHost {
         if cursor.is_some_and(|c| !v2::printable(c, v2::MAX_GUEST_CURSOR_BYTES)) {
             return failed(DebridFailure::Host("invalid cursor".into()));
         }
-        let Some(plugin) = self
-            .debrids()
+        let routes = self.inner.routes();
+        let Some(plugin) = routes
+            .debrids
             .iter()
             .find(|p| p.info.id == provider)
             .cloned()
@@ -4354,9 +4710,12 @@ impl PluginHost {
         if !caps.account_hashes {
             return failed(DebridFailure::Unsupported);
         }
-        let mut store =
-            self.inner
-                .plugin_store_with(&plugin, CallMode::ReadOnly, Some(ACCOUNT_PAGE_ALLOWANCE));
+        let mut store = self.inner.plugin_store_with(
+            &plugin,
+            routes.health_generation,
+            CallMode::ReadOnly,
+            Some(ACCOUNT_PAGE_ALLOWANCE),
+        );
         let generation = store.data().ctx.generation;
         // A cursor read under other credentials never goes out with these.
         if expected_generation.is_some_and(|expected| expected != generation) {
@@ -4368,17 +4727,28 @@ impl PluginHost {
         }
         let meter = store.data().call.meter.clone();
         let needles = store.data().ctx.redactions.clone();
-        let res = with_timeout(&self.inner, provider, INSPECT_TIMEOUT, async {
-            let inst = pre.instantiate_async(&mut store).await?;
-            Ok(Ok(inst
-                .velvet_provider_debrid_provider()
-                .call_account_hashes(&mut store, cursor)
-                .await?))
-        })
+        let res = with_timeout(
+            &self.inner,
+            provider,
+            INSPECT_TIMEOUT,
+            meter.clone(),
+            async {
+                let inst = pre.instantiate_async(&mut store).await?;
+                let answer = inst
+                    .velvet_provider_debrid_provider()
+                    .call_account_hashes(&mut store, cursor)
+                    .await?
+                    .map_err(|e| DebridFailure::from_wit(e, &needles, meter.retry_after()));
+                if let Err(error) = &answer {
+                    meter.guest_failure(error);
+                }
+                Ok(Ok(answer))
+            },
+        )
         .await;
         let result = match res {
             Ok(Ok(page)) => Ok(HashPage::from_wit(page)),
-            Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles, meter.retry_after())),
+            Ok(Err(e)) => Err(e),
             Err(host) => Err(DebridFailure::Host(host)),
         };
         if let Ok(page) = &result {
@@ -4433,9 +4803,8 @@ impl PluginHost {
         if let Err(e) = evidence::validate_op(op) {
             return (Err(e), none);
         }
-        let Some(plugin) = self
-            .inner
-            .routes()
+        let routes = self.inner.routes();
+        let Some(plugin) = routes
             .plugins
             .iter()
             .find(|p| p.info.id == provider && matches!(p.kind, PluginKind::EvidenceV2(..)))
@@ -4454,9 +4823,12 @@ impl PluginHost {
         if !evidence::has_capability(caps, op) {
             return (Err(EvidenceFailure::Unsupported), none);
         }
-        let mut store = self
-            .inner
-            .plugin_store_with(&plugin, CallMode::Standard, None);
+        let mut store = self.inner.plugin_store_with(
+            &plugin,
+            routes.health_generation,
+            CallMode::Standard,
+            None,
+        );
         let generation = store.data().ctx.generation;
         let needles = store.data().ctx.redactions.clone();
         let meter = store.data().call.meter.clone();
@@ -4472,61 +4844,67 @@ impl PluginHost {
                 Err(e) => return (Err(e), none),
             }
         };
-        let res = with_timeout(&self.inner, provider, CATALOG_TIMEOUT, async {
-            let inst = pre.instantiate_async(&mut store).await?;
-            let guest = inst.velvet_provider_evidence_provider();
-            let answer = match op {
-                EvidenceOp::Lookup { ids, kind } => {
-                    guest
-                        .call_lookup_work(
-                            &mut store,
-                            &evidence::ids_to_wit(ids),
-                            kind.map(evidence::media_kind_to_wit),
-                            &request,
-                        )
-                        .await?
-                }
-                EvidenceOp::Search { query, kind } => {
-                    guest
-                        .call_search(
-                            &mut store,
-                            query,
-                            kind.map(evidence::media_kind_to_wit),
-                            &request,
-                        )
-                        .await?
-                }
-                EvidenceOp::ReadLens { lens } => {
-                    guest.call_read_lens(&mut store, lens, &request).await?
-                }
-                EvidenceOp::Credits { ids, kind } => {
-                    guest
-                        .call_credits(
-                            &mut store,
-                            &evidence::ids_to_wit(ids),
-                            kind.map(evidence::media_kind_to_wit),
-                            &request,
-                        )
-                        .await?
-                }
-                EvidenceOp::Relations { ids, kind } => {
-                    guest
-                        .call_relations(
-                            &mut store,
-                            &evidence::ids_to_wit(ids),
-                            kind.map(evidence::media_kind_to_wit),
-                            &request,
-                        )
-                        .await?
-                }
-                EvidenceOp::Changes { since_epoch } => {
-                    guest
-                        .call_changes(&mut store, *since_epoch, &request)
-                        .await?
-                }
-            };
-            Ok(Ok(answer))
-        })
+        let res = with_timeout(
+            &self.inner,
+            provider,
+            CATALOG_TIMEOUT,
+            store.data().call.meter.clone(),
+            async {
+                let inst = pre.instantiate_async(&mut store).await?;
+                let guest = inst.velvet_provider_evidence_provider();
+                let answer = match op {
+                    EvidenceOp::Lookup { ids, kind } => {
+                        guest
+                            .call_lookup_work(
+                                &mut store,
+                                &evidence::ids_to_wit(ids),
+                                kind.map(evidence::media_kind_to_wit),
+                                &request,
+                            )
+                            .await?
+                    }
+                    EvidenceOp::Search { query, kind } => {
+                        guest
+                            .call_search(
+                                &mut store,
+                                query,
+                                kind.map(evidence::media_kind_to_wit),
+                                &request,
+                            )
+                            .await?
+                    }
+                    EvidenceOp::ReadLens { lens } => {
+                        guest.call_read_lens(&mut store, lens, &request).await?
+                    }
+                    EvidenceOp::Credits { ids, kind } => {
+                        guest
+                            .call_credits(
+                                &mut store,
+                                &evidence::ids_to_wit(ids),
+                                kind.map(evidence::media_kind_to_wit),
+                                &request,
+                            )
+                            .await?
+                    }
+                    EvidenceOp::Relations { ids, kind } => {
+                        guest
+                            .call_relations(
+                                &mut store,
+                                &evidence::ids_to_wit(ids),
+                                kind.map(evidence::media_kind_to_wit),
+                                &request,
+                            )
+                            .await?
+                    }
+                    EvidenceOp::Changes { since_epoch } => {
+                        guest
+                            .call_changes(&mut store, *since_epoch, &request)
+                            .await?
+                    }
+                };
+                Ok(Ok(answer))
+            },
+        )
         .await;
         let result = match res {
             Ok(Ok(page_result)) => {
@@ -4716,6 +5094,7 @@ impl Inner {
         };
         let mut store = self.store(
             "<loading>",
+            self.routes().health_generation,
             Arc::new(Vec::new()),
             Arc::new(Vec::new()),
             init,
@@ -6311,6 +6690,7 @@ mod tests {
         let host = PluginHost::load_from_dir(&dir, secrets).await.unwrap();
         let _store = host.inner.store(
             "v1-test",
+            host.inner.routes().health_generation,
             Arc::new(vec![]),
             Arc::new(vec![]),
             CallContext::v1(),
@@ -6407,6 +6787,172 @@ mod tests {
         assert_eq!(live.inner.shared.remembered_count(), 0);
     }
 
+    #[derive(Debug, Default)]
+    struct HealthSamples(Mutex<Vec<u64>>);
+    impl HealthObserver for HealthSamples {
+        fn revision(&self, _: &str) -> u64 {
+            0
+        }
+        fn public_response(&self) {}
+        fn completed(
+            &self,
+            _: &str,
+            generation: u64,
+            _: u64,
+            _: MeterSnapshot,
+            _: Duration,
+            _: bool,
+        ) {
+            self.0.lock().unwrap().push(generation);
+        }
+    }
+
+    fn health_fixture(kind: PluginKind, tag: u8) -> Arc<LoadedPlugin> {
+        Arc::new(LoadedPlugin {
+            info: LoadedPluginInfo {
+                id: "fixture".into(),
+                name: String::new(),
+                version: String::new(),
+                roles: vec![],
+                path: "fixture.component.wasm".into(),
+                abi: "0.1".into(),
+                allowed_hosts: vec![],
+            },
+            roles: Arc::default(),
+            allowed_hosts: Arc::default(),
+            kind,
+            digest: [tag; 8],
+            sha256: [tag; 32],
+            trusted_curation: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn catalog_reload_fences_health_without_invalidating_playback() {
+        let scratch = Scratch::new("catalog-health-reload");
+        let host = PluginHost::load_from_dir(&scratch.0, SecretConfig::default())
+            .await
+            .unwrap();
+        let samples = Arc::new(HealthSamples::default());
+        host.observe_health(samples.clone());
+        let publish_catalog = |tag| {
+            let catalog = health_fixture(PluginKind::TestCatalog, tag);
+            let ctx = host.inner.ctx.write().unwrap();
+            host.inner.publish_routes(
+                PluginRoutes {
+                    plugins: vec![catalog.clone()].into(),
+                    catalogs: vec![catalog].into(),
+                    ..Default::default()
+                },
+                &ctx,
+            );
+        };
+        publish_catalog(1);
+        let selected = host.inner.routes();
+        let playback = host.provider_generation();
+        publish_catalog(1);
+        assert!(
+            host.guard_health_generation(selected.health_generation)
+                .is_some()
+        );
+        publish_catalog(2);
+        let current = host.inner.routes();
+        assert_eq!(host.provider_generation(), playback);
+        assert_eq!(current.health_generation, selected.health_generation + 1);
+
+        // Both stores start after replacement, but only the second selection is live.
+        for routes in [&selected, &current] {
+            let store = host
+                .inner
+                .plugin_store(&routes.catalogs[0], routes.health_generation);
+            let meter = &store.data().call.meter;
+            meter.dispatched_untagged();
+            meter.finish("fixture", true);
+        }
+        let seen = samples.0.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [selected.health_generation, current.health_generation]
+        );
+        assert!(host.guard_health_generation(seen[0]).is_none());
+        assert!(host.guard_health_generation(seen[1]).is_some());
+
+        // Remove the catalog through the full directory reload path as well.
+        host.reload_components(&scratch.0).await.unwrap();
+        assert_eq!(host.provider_generation(), playback);
+        assert!(host.guard_health_generation(seen[1]).is_none());
+    }
+
+    #[tokio::test]
+    async fn reload_between_selection_and_store_cannot_relabel_health_samples() {
+        let scratch = Scratch::new("health-reload");
+        let host = PluginHost::load_with_options(
+            &scratch.0,
+            SecretConfig::default(),
+            Arc::new(CountingTransport(Default::default())),
+            None,
+        )
+        .await
+        .unwrap();
+        let samples = Arc::new(HealthSamples::default());
+        host.observe_health(samples.clone());
+        // Select a synthetic scraper, then remove it via a real empty reload
+        // before the fan-out task has a chance to create its store.
+        let scraper = health_fixture(PluginKind::TestScraper, 0);
+        host.update_secrets(SecretConfig::default());
+        {
+            let ctx = host.inner.ctx.write().unwrap();
+            host.inner.publish_routes(
+                PluginRoutes {
+                    plugins: vec![scraper.clone()].into(),
+                    scrapers: vec![scraper].into(),
+                    ..Default::default()
+                },
+                &ctx,
+            );
+        }
+        let selected = host.inner.routes();
+        let generation = host.provider_generation();
+        host.reload_components(&scratch.0).await.unwrap();
+        assert_eq!(host.provider_generation(), generation + 1);
+        host.fan_out(
+            &selected.scrapers,
+            selected.health_generation,
+            SCRAPE_TIMEOUT,
+            (CallMode::Standard, None),
+            |_, store| async move {
+                store.data().call.meter.dispatched_untagged();
+                Ok(Ok(()))
+            },
+        )
+        .await;
+        let seen = samples.0.lock().unwrap();
+        assert_eq!(*seen, [selected.health_generation]);
+        assert!(host.guard_health_generation(seen[0]).is_none());
+    }
+
+    #[tokio::test]
+    async fn health_publication_excludes_route_generation_writes() {
+        let scratch = Scratch::new("health-generation");
+        let host = PluginHost::load_with_options(
+            &scratch.0,
+            SecretConfig::default(),
+            Arc::new(CountingTransport(Default::default())),
+            None,
+        )
+        .await
+        .unwrap();
+        let generation = host.inner.routes().health_generation;
+        let guard = host.guard_health_generation(generation).unwrap();
+        assert!(matches!(
+            host.inner.ctx.try_write(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        host.update_secrets(SecretConfig::default());
+        assert!(host.guard_health_generation(generation).is_none());
+    }
+
     #[tokio::test]
     async fn timeout_releases_call_permit_and_epoch_guard() {
         let scratch = Scratch::new("call-timeout");
@@ -6423,11 +6969,127 @@ mod tests {
             &live.inner,
             "test",
             Duration::from_millis(50),
+            Arc::default(),
             std::future::pending(),
         )
         .await;
         assert!(reply.unwrap_err().contains("timed out"));
         assert_eq!(live.inner.call_permits.available_permits(), before);
         assert_eq!(live.inner.ticker.state.lock().unwrap().active, 0);
+
+        let meter = Arc::new(v2::CallMeter::default());
+        meter
+            .cache_check
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let deadline =
+            CallDeadline::cache_check(tokio::time::Instant::now() + Duration::from_millis(20));
+        let result = with_timeout::<()>(&live.inner, "test", deadline, meter.clone(), async {
+            meter.dispatched_untagged();
+            std::future::pending().await
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(meter.snapshot().failure, Some(FetchFailure::Busy));
+        let expired = Arc::new(v2::CallMeter::default());
+        let result = with_timeout::<()>(&live.inner, "test", deadline, expired.clone(), async {
+            panic!("an expired fan-out must not dispatch");
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(expired.snapshot().failure, Some(FetchFailure::Busy));
+    }
+
+    #[tokio::test]
+    async fn full_cache_timeout_is_upstream_unless_queued_locally() {
+        let scratch = Scratch::new("cache-timeout");
+        let live = PluginHost::load_with_options(
+            &scratch.0,
+            SecretConfig::default(),
+            Arc::new(CountingTransport(Default::default())),
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::pause();
+        for (wait, expected) in [(0, FetchFailure::Timeout), (250, FetchFailure::Busy)] {
+            let inner = &live.inner;
+            let permits = inner
+                .call_permits
+                .acquire_many(MAX_CONCURRENT_GUEST_CALLS as u32)
+                .await
+                .unwrap();
+            let meter = Arc::new(v2::CallMeter::default());
+            meter.cache_check.store(true, Ordering::Relaxed);
+            // The brain starts its five-second phase before acquiring its
+            // own budget. Neither that overhead nor task spawn is a short slice.
+            let phase_end = tokio::time::Instant::now() + CACHE_CHECK_TIMEOUT;
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let deadline = CallDeadline::cache_check(phase_end);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            let mut call = std::pin::pin!(with_timeout::<()>(
+                inner,
+                "test",
+                deadline,
+                meter.clone(),
+                async {
+                    meter.dispatched_untagged();
+                    std::future::pending().await
+                }
+            ));
+            if wait > 0 {
+                assert!(futures::poll!(&mut call).is_pending());
+                tokio::time::advance(Duration::from_millis(wait)).await;
+            }
+            drop(permits);
+            assert!(call.await.is_err());
+            assert_eq!(meter.snapshot().requests, 1);
+            assert_eq!(meter.snapshot().failure, Some(expected));
+        }
+    }
+
+    #[test]
+    fn v1_mixed_failures_never_evict_cached_sources() {
+        for message in [
+            "torrent is not cached, HTTP 429",
+            "plugin: torrent is not cached, rate-limited",
+        ] {
+            assert!(matches!(
+                v1_resolve_failure("plugin", message.into()),
+                DebridFailure::RateLimited { .. }
+            ));
+        }
+        assert_eq!(
+            v1_resolve_failure("plugin", "plugin: torrent is not cached, HTTP 401".into()),
+            DebridFailure::AuthFailed
+        );
+        for reason in [
+            "HTTP 503: torrent is not cached",
+            "trapped: torrent is not cached",
+            "torrent is not cached, quota exceeded",
+            "torrent is not cached (status: quota_exceeded)",
+            "torrent is not cached, HTTP 502",
+            "possibly not cached",
+        ] {
+            let message = format!("debrid resolve failed: plugin: {reason}");
+            assert!(!is_definitive_miss("plugin", &message));
+            assert!(matches!(
+                v1_resolve_failure("plugin", message),
+                DebridFailure::Upstream(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn v1_coordinate_misses_are_retryable() {
+        for message in ["torrent is not cached", "plugin: NOT CACHED"] {
+            assert_eq!(
+                v1_resolve_failure("plugin", message.into()),
+                DebridFailure::NotCached
+            );
+        }
+        assert_eq!(
+            v1_resolve_failure("plugin", "plugin: no file matches episode".into()),
+            DebridFailure::NoMatchingFile
+        );
     }
 }

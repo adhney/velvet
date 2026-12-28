@@ -1889,6 +1889,7 @@ async fn start_for_viewer(
     let mut skipped_language_conflict = false;
     let mut last_error: Option<crate::http::ApiError> = None;
     let mut queue = SourceQueue::default();
+    let mut skipped = std::collections::HashSet::new();
 
     let selection = if explicit_stream_id.is_some() {
         crate::http::WatchChoice::Manual
@@ -1901,7 +1902,13 @@ async fn start_for_viewer(
             CandidateChoice::Ticketed(id) => velvet_plugins::PluginHost::playback_stream_addon(id),
             CandidateChoice::Resolved { .. } => None,
         };
-        if explicit_stream_id.is_none() && !queue.admit(addon) {
+        let debrid = match choice {
+            CandidateChoice::Resolved { candidate, .. } => candidate.debrid_provider.as_deref(),
+            _ => None,
+        };
+        if explicit_stream_id.is_none()
+            && (debrid.is_some_and(|d| skipped.contains(d)) || !queue.admit(addon))
+        {
             continue;
         }
         // A start on an addon's stream is answered by one deadline, as a
@@ -1962,7 +1969,15 @@ async fn start_for_viewer(
                 // own meaning decides (never its HTTP status): stop, skip the
                 // addon's other sources, or allow it one more.
                 if explicit_stream_id.is_some() || queue.failed(addon, err.fallback) {
-                    return err.error.into_response();
+                    return crate::http::playback_error_for_viewer(&state, &headers, err.error)
+                        .await
+                        .into_response();
+                }
+                if let Some(fields) = err.error.2.as_ref()
+                    && fields["skip_provider"] == true
+                    && let Some(id) = fields["provider"].as_str().or(debrid)
+                {
+                    skipped.insert(id.to_owned());
                 }
                 last_error = Some(err.error);
                 continue;
@@ -2074,7 +2089,9 @@ async fn start_for_viewer(
             return no_matching_source().into_response();
         }
         if let Some(err) = last_error {
-            return err.into_response();
+            return crate::http::playback_error_for_viewer(&state, &headers, err)
+                .await
+                .into_response();
         }
         return crate::http::coded_error(
             StatusCode::NOT_FOUND,
@@ -3346,6 +3363,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn watch_start_provider_failures_hide_account_details_behind_guardian() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let pin = crate::pin_auth::hash_pin("household", "1234").unwrap();
+        state.db.set_profile_pin(&pin).await.unwrap();
+        let mut unlocked = HeaderMap::new();
+        let grant = state.pin_auth.issue_unlock_token("household").unwrap();
+        unlocked.insert("x-velvet-parental-token", grant.token.parse().unwrap());
+        for code in ["PROVIDER_EXPIRED", "PROVIDER_QUOTA", "TORBOX_MONTHLY_LIMIT"] {
+            for (headers, restricted, expected) in [
+                (&HeaderMap::new(), false, "UPSTREAM_ERROR"),
+                (&unlocked, false, code),
+                (&unlocked, true, "UPSTREAM_ERROR"),
+            ] {
+                let mut profile = velvet_proto::profiles::Profile::everyone();
+                profile.is_kids = restricted;
+                state
+                    .content_profiles
+                    .write()
+                    .unwrap()
+                    .insert(profile.id.clone(), profile);
+                let err = crate::http::coded_error(
+                    StatusCode::BAD_GATEWAY,
+                    code,
+                    "private",
+                    Some("private"),
+                )
+                .with_fields(serde_json::json!({"skip_provider": true}));
+                let response = crate::http::playback_error_for_viewer(&state, headers, err)
+                    .await
+                    .into_response();
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(json["code"], expected);
+                assert_eq!(json["skip_provider"], true);
+                if expected != code {
+                    assert!(!json.to_string().contains("private"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_failed_source_rules_out_only_what_its_meaning_says() {
         use crate::http::SourceFallback::{Continue, OneMoreFromAddon, SkipAddon, Stop};
@@ -3539,6 +3600,8 @@ mod tests {
         };
         let candidate = |id| test_candidate(id, "Movie.2025.1080p.WEB-DL", "AVC", "SDR", 0, 20);
         let mut resolved = velvet_proto::StreamResolveResponse {
+            resolve_status: None,
+            degraded_providers: Vec::new(),
             audio_mode: None,
             preferred_audio_lang: None,
             preferred_subtitle_lang: None,

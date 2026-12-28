@@ -495,6 +495,28 @@ pub(crate) async fn sync_adapter_timed(
     };
 
     times.crawl_ms = ms_since(crawl_started);
+    {
+        use velvet_proto::HealthState as H;
+        let health = match &crawled {
+            Ok((_, _, true)) => H::Healthy,
+            Err(AdapterError::Unauthorized) => H::AuthFailed,
+            Err(AdapterError::Status(429)) => H::RateLimited,
+            Err(AdapterError::Timeout | AdapterError::Network | AdapterError::Tls) => {
+                H::Unreachable
+            }
+            _ => H::Degraded,
+        };
+        let lock = state.adapters.publish_lock(adapter_id);
+        let _guard = lock.lock().await;
+        // publish_secrets replaces runtimes and clears their health under
+        // the write side. Never hold this read guard across an await.
+        let _secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
+        if publication.live() {
+            state
+                .health
+                .record(&format!("server:{adapter_id}"), health, None);
+        }
+    }
     let (probe_res, raw_items, complete) = match crawled {
         Ok(res) => res,
         Err(err) => {
