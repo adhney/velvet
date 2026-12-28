@@ -1341,6 +1341,12 @@
   // discovery, pairing, device registration and external URLs stay untagged.
   var PERSONAL_API = /^\/api\/v1\/(?:home|feed|search|recall|media|series|works|connections|history|saved|watched|progress|playback|pins|radar|profiles|streams\/(?:resolve|play|release|[^/]+\/(?:tracks|subs)))(?:\/|$)/;
 
+  // The connection failed, before the reply or part way through its body.
+  function networkFailed(err) {
+    if (err && typeof err === "object" && !err.status) err.networkError = true;
+    throw err;
+  }
+
   BrainClient.prototype.requestRaw = function (path, opts) {
     var self = this;
     if (!this.baseUrl) {
@@ -1366,7 +1372,10 @@
     // it is still the same Brain, even if playback hasn't stopped yet.
     if ((viewer.id != null || viewer !== this.viewer) &&
         (viewer.baseUrl !== this.baseUrl || viewer.brainId !== this.verifiedBrainId)) {
-      return Promise.reject(new Error("Brain changed"));
+      // Nothing was sent. Like an outage, it passes once the reconnect has checked the Brain.
+      var unverified = new Error("Brain changed");
+      unverified.networkError = true;
+      return Promise.reject(unverified);
     }
     var extraHeaders = o.headers;
     if (extraHeaders) {
@@ -1434,13 +1443,8 @@
           return self.requestRaw(path, opts);
         }
         return raw;
-      });
-    }, function (netErr) {
-      if (netErr && typeof netErr === "object" && !netErr.status) {
-        netErr.networkError = true;
-      }
-      throw netErr;
-    });
+      }, networkFailed);
+    }, networkFailed);
     return timeoutMs ? withTimeout(pending, timeoutMs, ctrl) : pending;
   };
 
@@ -1889,13 +1893,20 @@
     return this.postJson("/api/v1/streams/play", payload, { timeoutMs: PLAY_TIMEOUT_MS });
   };
 
-  BrainClient.prototype.releaseStream = function (leaseId, keepalive, viewer) {
-    if (!leaseId) return Promise.resolve();
+  // `abandonedPlaybackId`: a source switch dropped before it started. The Brain gives the
+  // playhead back to the play this TV never left.
+  BrainClient.prototype.releaseStream = function (leaseId, keepalive, viewer, abandonedPlaybackId) {
+    if (!leaseId && !abandonedPlaybackId) return Promise.resolve();
+    var body = { lease_id: leaseId || undefined };
+    if (abandonedPlaybackId) {
+      body.abandoned_playback_id = abandonedPlaybackId;
+      body.device_id = (viewer && viewer.deviceId) || (this.deviceProfile && this.deviceProfile.device_id);
+    }
     return this.requestRaw("/api/v1/streams/release", {
       viewer: viewer,
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ lease_id: leaseId }),
+      body: JSON.stringify(body),
       keepalive: !!keepalive
     }).catch(function () {});
   };
@@ -1928,12 +1939,27 @@
           kind: body.kind, title: body.title, duration_secs: body.duration_secs,
           last_played: isFinite(Date.parse(ack.receipt_at)) ? ack.receipt_at : undefined,
           position_secs: body.position_secs, percent: body.percent, watched: body.watched }, "local", previous);
-      } else if (ack === null && viewer === self.viewer && viewer.id !== "guest" && body.playback_id) {
+      } else if (ack === null && viewer === self.viewer && viewer.id !== "guest" && body.playback_id &&
+          !self._replaced(body)) {
         // Queue the latest failed fenced bookmark so it flushes once Brain reconnects.
         self._queuedFinalProgress = { viewer: viewer, body: body };
       }
       return ack;
     });
+  };
+
+  // `playbackId` now plays this unit. What an older play of it has queued, or fails to send from
+  // here on, is out of date: flushed later, it could take the unit back.
+  BrainClient.prototype.unitStarted = function (mediaId, season, episode, playbackId) {
+    this._startedUnit = { key: this._progressTitle(mediaId), unit: progressUnit(season, episode), playbackId: playbackId };
+    var queued = this._queuedFinalProgress;
+    if (queued && this._replaced(queued.body)) this._queuedFinalProgress = null;
+  };
+
+  BrainClient.prototype._replaced = function (body) {
+    var started = this._startedUnit;
+    return !!started && body.playback_id !== started.playbackId &&
+      this._progressTitle(body.media_id) === started.key && progressUnit(body.season, body.episode) === started.unit;
   };
 
   BrainClient.prototype.flushQueuedProgress = function () {

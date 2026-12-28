@@ -1589,6 +1589,10 @@ object StreamPayloads {
         resumeByteOffset: Long? = null,
         manualChoice: Boolean = false,
         expectedPlaybackId: String? = null,
+        /** Only that exact lease on this TV: a newer play here wins too (switches and rollbacks). */
+        strictExpected: Boolean = false,
+        /** Rises with every switch, recovery and rollback: the Brain never lets an earlier one replace a later one. */
+        switchSeq: Long? = null,
     ): JSONObject {
         val wireMediaId = context.effectiveWireMediaId
         val wireKind = context.effectiveWireKind
@@ -1614,6 +1618,8 @@ object StreamPayloads {
         if (manualChoice) body.put("manual_choice", true)
         if (!expectedPlaybackId.isNullOrBlank()) {
             body.put("expected_playback_id", expectedPlaybackId)
+            if (strictExpected) body.put("strict_expected_playback_id", true)
+            if (switchSeq != null) body.put("switch_seq", switchSeq)
         }
         // Register a generic direct link without forwarding optional scraper metadata. A hash
         // in either the request or the nested candidate would request a new debrid resolution.
