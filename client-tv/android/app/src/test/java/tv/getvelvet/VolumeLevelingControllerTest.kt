@@ -258,6 +258,21 @@ class VolumeLevelingControllerTest {
     }
 
     @Test
+    fun realPlayerRendersAudioThroughVelvetsDtsHdFallback() {
+        val player = VelvetPlaybackController::class.java.getDeclaredMethod("buildPlayer")
+            .apply { isAccessible = true }
+            .invoke(PlaybackFixture().controller) as ExoPlayer
+        try {
+            val audio = (0 until player.rendererCount)
+                .filter { player.getRendererType(it) == C.TRACK_TYPE_AUDIO }
+                .map { player.getRenderer(it) }
+            assertTrue("Got $audio", audio.single() is VelvetAudioRenderer)
+        } finally {
+            player.release()
+        }
+    }
+
+    @Test
     fun platformDecoderProbeChecksRateChannelCountAndProfileForMatchingMime() {
         val mime = MimeTypes.AUDIO_AAC
         val caps = MediaCodecInfoBuilder.CodecCapabilitiesBuilder.newBuilder()
@@ -272,10 +287,11 @@ class VolumeLevelingControllerTest {
         MediaCodecUtil.clearDecoderInfoCache()
         val stereo = Format.Builder().setSampleMimeType(mime).setSampleRate(48_000).setChannelCount(2).build()
 
-        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo.buildUpon().setChannelCount(64).build()))
-        assertTrue(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo))
-        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo.buildUpon().setSampleRate(384_000).build()))
-        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(stereo.buildUpon().setCodecs("mp4a.40.42").build()))
+        val app = RuntimeEnvironment.getApplication()
+        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(app, stereo.buildUpon().setChannelCount(64).build()))
+        assertTrue(PcmPreferringAudioSink.defaultHasPcmDecoder(app, stereo))
+        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(app, stereo.buildUpon().setSampleRate(384_000).build()))
+        assertFalse(PcmPreferringAudioSink.defaultHasPcmDecoder(app, stereo.buildUpon().setCodecs("mp4a.40.42").build()))
     }
 
     @Test

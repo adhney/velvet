@@ -177,11 +177,11 @@ class DeviceProfilesTest {
     }
 
     @Test
-    fun opticalPreferenceRanksNativeCodecsAheadOfDownmixAndOmitsLossless() {
+    fun opticalPreferenceRanksNativeCodecsAheadOfDownmixAndOmitsTrueHd() {
         val optical = AudioOutput.OPTICAL_SPDIF.preferredAudioMimeTypes
-        assertEquals(listOf("audio/ac3", "audio/vnd.dts", "audio/raw"), optical.take(3))
+        assertEquals(listOf("audio/ac3", "audio/vnd.dts", "audio/vnd.dts.hd", "audio/raw"), optical.take(4))
         assertTrue(optical.indexOf("audio/eac3") > optical.indexOf("audio/raw"))
-        assertTrue("audio/true-hd" !in optical && "audio/vnd.dts.hd" !in optical)
+        assertTrue("audio/true-hd" !in optical)
     }
 
     @Test
@@ -239,7 +239,7 @@ class DeviceProfilesTest {
             ).audioOutput,
         )
 
-        // Platform ENCODING_DTS_HD_MA (29) alone is not supported by Media3 1.6.1 -> STEREO_PCM.
+        // Platform ENCODING_DTS_HD_MA (29) alone is not supported by Media3 1.9.5 -> STEREO_PCM.
         val dtsHdMaOnly = AudioRouteCapabilities(
             routedSinks = listOf(AudioSinkCapabilities(AudioSinkKind.HDMI)),
             directEncodings = setOf(AudioPassthroughEncoding.DTS_HD_MA),

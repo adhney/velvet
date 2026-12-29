@@ -13,9 +13,10 @@ enum class AudioOutput(
         "optical_spdif",
         "Optical SPDIF",
         // AC-3 / DTS / stereo (2.0) LPCM reach the soundbar untouched (multichannel LPCM is gated
-        // in TrackCatalog). AAC decodes to PCM. DD+ needs a TV-side downmix, so it ranks last;
-        // TrueHD and DTS-HD are deliberately unlisted.
-        listOf("audio/ac3", "audio/vnd.dts", "audio/raw", "audio/mp4a-latm", "audio/eac3"),
+        // in TrackCatalog). DTS-HD reaches it as its embedded core DTS, so it ranks right behind
+        // plain DTS. AAC decodes to PCM. DD+ needs a TV-side downmix, so it ranks last; TrueHD has
+        // no core to fall back to and is deliberately unlisted.
+        listOf("audio/ac3", "audio/vnd.dts", "audio/vnd.dts.hd", "audio/raw", "audio/mp4a-latm", "audio/eac3"),
     ),
     HDMI_EARC(
         "hdmi_earc",
@@ -97,7 +98,7 @@ data class AudioRouteCapabilities(
     /** All currently connected output sinks (`AudioManager.getDevices(GET_DEVICES_OUTPUTS)`). */
     val connectedSinks: List<AudioSinkCapabilities> = emptyList(),
     /**
-     * Direct passthrough encodings matching Media3 1.6.1's playback oracle:
+     * Direct passthrough encodings matching Media3 1.9.5's playback oracle:
      * - API 33+: non-IEC61937 `AudioManager.getDirectProfilesForAttributes`
      * - API 29–32: per-encoding `AudioTrack.isDirectPlaybackSupported`
      * - API 25–28: Media3 `AudioCapabilities.getCapabilities` (respects Bluetooth and external surround)
@@ -143,8 +144,8 @@ data class VelvetDeviceProfile(
 
 object DeviceProfiles {
     /**
-     * Lossless bitstream encodings supported by Media3 1.6.1 `AudioCapabilities` / `DefaultAudioSink`.
-     * Platform `ENCODING_DTS_HD_MA` (29) is deliberately excluded because Media3 1.6.1 maps
+     * Lossless bitstream encodings supported by Media3 1.9.5 `AudioCapabilities` / `DefaultAudioSink`.
+     * Platform `ENCODING_DTS_HD_MA` (29) is deliberately excluded because Media3 1.9.5 maps
      * `audio/vnd.dts.hd` exclusively to `C.ENCODING_DTS_HD` (8) and drops encoding 29.
      */
     private val LOSSLESS_PASSTHROUGH_ENCODINGS: Set<AudioPassthroughEncoding> = setOf(
