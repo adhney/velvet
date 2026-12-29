@@ -109,6 +109,7 @@
   const SEND_REWIND_SECS = 5;
   const UNDO_TOAST_MS = 6000;
   const WATCH_REPORT_MS = 10000;
+  const BROWSE_RECHECK_MS = 8000; // the Brain gives an addon 6 seconds to name its shelves
   const WATCH_FORWARD_SECS = 30;
   const WATCH_BEHIND_SECS = 20;
   const CATCH_PLAN_RETRY_MS = 30000;
@@ -7636,6 +7637,9 @@
     page: 0,
     hasMore: false,
     gen: 0,
+    loadGen: 0,
+    recheckGen: 0,
+    recheckTimer: 0,
     abort: null,
     savedRemovals: null,
     selection: new Map(), // section -> { groupKey, chipId }
@@ -7819,11 +7823,27 @@
     if (app.dataset.mode === "browse") loadBrowse();
   }
 
+  /** The Brain reads addon shelves in the background, so a first answer can miss some: ask once more. */
+  function recheckBrowseSoon() {
+    clearTimeout(browse.recheckTimer);
+    browse.recheckTimer = setTimeout(() => {
+      // Someone already paging a shelf keeps their place; the next visit asks again.
+      const paging = browse.page > 1 || $("browse-more").disabled;
+      if (browse.loaded && app.dataset.mode === "browse" && !paging) loadBrowse({ recheck: true });
+    }, BROWSE_RECHECK_MS);
+  }
+
   /** Load the shelves. A `recheck` keeps the shown ones unless Discovery really changed. */
   async function loadBrowse({ recheck = false } = {}) {
     // Set now so a tab hop can't start a second load; reset below on failure.
     browse.loaded = true;
+    // A full load replaces whatever is in flight; a recheck only replaces an older recheck.
+    if (!recheck) browse.loadGen++;
+    const gen = browse.loadGen;
+    const recheckGen = ++browse.recheckGen;
     const epoch = profiles.epoch;
+    const outdated = () => epoch !== profiles.epoch || gen !== browse.loadGen
+      || (recheck && recheckGen !== browse.recheckGen);
     if (!recheck) {
       loadContinue();
       setText($("browse-status"), "Gathering titles…");
@@ -7836,7 +7856,7 @@
         // Never asked for while the household has Wrestling off.
         wrestling.enabled ? getJson(WRESTLING_DISCOVERY_PATH).catch(() => null) : null,
       ]);
-      if (epoch !== profiles.epoch) return;
+      if (outdated()) return;
       const categories = [
         ...(Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section !== "anime" && c?.section !== "wrestling") : []),
         ...animeCategoriesFrom(main, anime),
@@ -7860,7 +7880,7 @@
         browse.section = "library";
       }
     } catch {
-      if (epoch !== profiles.epoch || recheck) return;
+      if (outdated() || recheck) return;
       browse.categories = [];
       browse.library = { enabled: false, libraryOnly: false, sections: [] };
       const libBtn = $("browse-section-library");
@@ -7878,6 +7898,7 @@
       return;
     }
     selectSection(browse.section, { force: true });
+    if (!recheck) recheckBrowseSoon();
   }
 
   let continueGen = 0;

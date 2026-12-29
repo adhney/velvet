@@ -12289,6 +12289,95 @@ test("Browse keeps addon anime shelves after the native ones and picks up shelve
   assert.deepEqual(animeShelves(), ["anime_legacy", "addoncat:lists:anime:top"]);
 });
 
+test("Browse asks once more for shelves the Brain was still reading", async () => {
+  const clock = watchClock();
+  const shelf = (id) => ({ id, label: id, group: "list", section: "movies" });
+  const late = shelf("addoncat:lists:movie:popular");
+  let main = [shelf("trending_movies")];
+  let asked = 0;
+  const { api, elementById } = loadRemoteHelpers({
+    globals: clock.globals,
+    fetchImpl: async (url) => {
+      const { pathname } = new URL(url, "http://127.0.0.1:7420");
+      if (pathname === "/api/v1/discovery") {
+        asked += 1;
+        return jsonReply(200, { categories: main });
+      }
+      if (pathname === "/api/v1/anime/discovery") return jsonReply(200, { categories: [] });
+      if (url.includes("page=2")) return new Promise(() => {});
+      if (pathname.startsWith("/api/v1/feed/")) return jsonReply(200, { items: [], has_more: true });
+      return jsonReply(404, {});
+    },
+  });
+  const shelves = () => [...api.browseView().shelves];
+
+  api.setMode("browse");
+  await settle(20);
+  assert.ok(!shelves().includes(late.id));
+  main = [...main, late];
+  await clock.advance(8000);
+  await settle(20);
+  assert.ok(shelves().includes(late.id), "no visit or reload needed");
+  await clock.advance(60000);
+  assert.equal(asked, 2, "it asks once more, not forever");
+
+  // Someone loading more titles keeps their place.
+  api.invalidateBrowseShelves();
+  await settle(20);
+  elementById("browse-more").dispatch("click");
+  await clock.advance(60000);
+  assert.equal(asked, 3);
+
+  // Nobody is looking at Browse when the time comes: the next visit asks instead.
+  api.invalidateBrowseShelves();
+  await settle(20);
+  api.setMode("remote");
+  await clock.advance(60000);
+  assert.equal(asked, 4);
+});
+
+for (const next of ["load", "recheck"]) {
+  test(`a Browse recheck that answers late never undoes a newer ${next}`, async () => {
+    const shelf = (id) => ({ id, label: id, group: "list", section: "movies" });
+    let hold = null;
+    let main = [shelf("trending_movies"), shelf("addoncat:lists:movie:old")];
+    const { api } = loadRemoteHelpers({
+      fetchImpl: async (url) => {
+        const { pathname } = new URL(url, "http://127.0.0.1:7420");
+        if (pathname === "/api/v1/discovery") {
+          const reply = jsonReply(200, { categories: main });
+          await hold;
+          return reply;
+        }
+        if (pathname === "/api/v1/anime/discovery") return jsonReply(200, { categories: [] });
+        if (pathname.startsWith("/api/v1/feed/")) return jsonReply(200, { items: [], has_more: false });
+        return jsonReply(404, {});
+      },
+    });
+    api.setMode("browse");
+    await settle(20);
+
+    // The recheck reads the old answer, then the addon's shelves change.
+    const revisit = () => {
+      api.setMode("remote");
+      api.setMode("browse");
+    };
+    let release;
+    hold = new Promise((resolve) => { release = resolve; });
+    main = [...main, shelf("addoncat:lists:movie:stale")];
+    revisit();
+    await settle(5);
+    hold = null;
+    main = [shelf("trending_movies"), shelf("addoncat:lists:movie:new")];
+    if (next === "load") api.invalidateBrowseShelves();
+    else revisit();
+    await settle(20);
+    release();
+    await settle(20);
+    assert.deepEqual([...api.browseView().shelves], ["trending_movies", "addoncat:lists:movie:new"]);
+  });
+}
+
 test("addon changes reload Browse, a check reveals catalogs, and a locked save opens the setup gate", async () => {
   const catalogs = [{ key: "movie:popular", name: "Popular Movies", section: "movies", enabled: true }];
   const lists = { id: "lists", name: "Lists", status: "unchecked" };
