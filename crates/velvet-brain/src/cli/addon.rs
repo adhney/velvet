@@ -28,7 +28,10 @@ use velvet_proto::{
 use super::archive::PLUGIN_SUFFIX;
 use super::stdin_secret;
 use super::{BrainClient, Output, local_url};
-use crate::addon_import::{index_existing_addons, plan_aiomanager_preview, unique_addon_id_with};
+use crate::addon_import::{
+    PlannedPreview, catalog_only, index_existing_addons, plan_aiomanager_preview,
+    unique_addon_id_with,
+};
 use crate::config::{self, BrainConfig, CliOptions};
 use crate::plugin_install::component_files;
 
@@ -322,6 +325,26 @@ fn skip_reason_label(reason: AioManagerImportSkipReason) -> &'static str {
     }
 }
 
+/// Eligible candidates in stream-first order. Same-host lookalikes and
+/// catalog-only addons are left out, so re-running import neither stacks
+/// duplicate configs nor adds shelves the user did not ask for.
+fn eligible_import_keys(planned: &PlannedPreview, include_disabled: bool) -> Vec<u32> {
+    let mut eligible_keys = Vec::new();
+    for want_streams in [true, false] {
+        for cand in &planned.candidates {
+            if cand.item.importable
+                && (cand.item.enabled || include_disabled)
+                && cand.item.similar_existing_id.is_none()
+                && cand.item.has_streams == want_streams
+                && !catalog_only(&cand.item)
+            {
+                eligible_keys.push(cand.key);
+            }
+        }
+    }
+    eligible_keys
+}
+
 pub(super) async fn import_aiomanager(cli: &CliOptions, options: ImportOptions) -> Result<Output> {
     let config = config::load_client_brain(cli)?;
     let scope = if options.allow_private_network {
@@ -384,21 +407,7 @@ pub(super) async fn import_aiomanager(cli: &CliOptions, options: ImportOptions) 
         scope,
     );
 
-    // Select eligible candidates in stream-first order up to `remaining_slots`,
-    // skipping same-origin `similar_existing_id` entries by default so re-running
-    // import does not silently stack duplicate configs beside an existing entry.
-    let mut eligible_keys: Vec<u32> = Vec::new();
-    for want_streams in [true, false] {
-        for cand in &planned.candidates {
-            if cand.item.importable
-                && (cand.item.enabled || options.include_disabled)
-                && cand.item.similar_existing_id.is_none()
-                && cand.item.has_streams == want_streams
-            {
-                eligible_keys.push(cand.key);
-            }
-        }
-    }
+    let eligible_keys = eligible_import_keys(&planned, options.include_disabled);
     let selected_key_set: HashSet<u32> = eligible_keys
         .iter()
         .take(planned.remaining_slots)
@@ -446,6 +455,8 @@ pub(super) async fn import_aiomanager(cli: &CliOptions, options: ImportOptions) 
                 format!("skip (same host as existing \"{sim_id}\")")
             } else if let Some(reason) = item.skip_reason {
                 format!("skip ({})", skip_reason_label(reason))
+            } else if catalog_only(item) {
+                "skip (catalog-only; add it with `velvet-brain addon add`)".to_owned()
             } else {
                 "skip".to_owned()
             };
@@ -806,6 +817,48 @@ mod tests {
         assert_eq!(checked_timeout("5000").unwrap(), 5000);
         assert!(checked_timeout("10").is_err());
         assert!(checked_timeout("x").is_err());
+    }
+
+    #[test]
+    fn import_leaves_catalog_only_addons_to_the_user() {
+        let item = |host: &str, enabled, has_streams, has_subtitles, has_catalogs| {
+            velvet_plugins::HydraAddon {
+                name: Some(host.into()),
+                transport_url: format!("https://{host}.example.com/manifest.json"),
+                enabled,
+                has_streams,
+                has_subtitles,
+                has_catalogs,
+            }
+        };
+        let collection = velvet_plugins::HydraCollection {
+            addons: vec![
+                item("lists", true, false, false, true),
+                item("subs", true, false, true, true),
+                item("streams", true, true, false, true),
+                item("off", false, true, false, false),
+                item("off-lists", false, false, false, true),
+            ],
+            total_remote: 5,
+            truncated: false,
+        };
+        let planned = plan_aiomanager_preview(
+            &collection,
+            &Default::default(),
+            &HashSet::new(),
+            true,
+            NetworkScope::Public,
+        );
+        let picked_by_default: HashSet<u32> = planned
+            .candidates
+            .iter()
+            .filter(|cand| cand.item.default_selected)
+            .map(|cand| cand.key)
+            .collect();
+        let eligible = eligible_import_keys(&planned, false);
+        assert_eq!(eligible, [2, 1]);
+        assert_eq!(picked_by_default, eligible.into_iter().collect());
+        assert_eq!(eligible_import_keys(&planned, true), [2, 3, 1]);
     }
 
     #[test]

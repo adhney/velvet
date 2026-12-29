@@ -173,6 +173,13 @@ pub fn detect_plugin_overlap(
     None
 }
 
+/// Catalog-only addons stay importable but are never picked by default, so
+/// users opt into regional or custom catalogs instead of importing duplicate
+/// shelves.
+pub fn catalog_only(item: &AioManagerPreviewItem) -> bool {
+    item.has_catalogs && !item.has_streams && !item.has_subtitles
+}
+
 /// Plan a display-safe preview of a Hydra collection against existing Velvet
 /// addons and loaded plugins.
 ///
@@ -310,16 +317,11 @@ pub fn plan_aiomanager_preview(
             if selected >= remaining_slots {
                 break;
             }
-            // Catalog-only addons stay importable but unchecked, so users opt
-            // into regional or custom catalogs instead of importing duplicate
-            // shelves by default.
-            let catalog_only =
-                !cand.item.has_streams && !cand.item.has_subtitles && cand.item.has_catalogs;
             if cand.item.importable
                 && cand.item.enabled
                 && cand.item.similar_existing_id.is_none()
                 && cand.item.has_streams == want_streams
-                && !catalog_only
+                && !catalog_only(&cand.item)
                 && !cand.item.default_selected
             {
                 cand.item.default_selected = true;
@@ -693,7 +695,7 @@ mod tests {
         let plan =
             plan_aiomanager_preview(&collection, &existing, &plugins, true, NetworkScope::Public);
         assert_eq!(plan.remaining_slots, MAX_ADDONS - 1);
-        // Catalog-only Cinemeta is now importable.
+        // Catalog-only Cinemeta is importable, but left for the user to pick.
         assert!(plan.candidates[0].item.importable);
         assert!(plan.candidates[0].item.has_catalogs);
         assert!(
