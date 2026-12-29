@@ -286,7 +286,9 @@ paths:
         /api/v1/feed/{feed}`. With any lens parameter it runs a lens and returns a `DiscoveryPage`. Lists are comma
         separated and unknown parameters are refused. When the viewer may use at least one local library or enabled
         media server, the catalog also carries `library`, starts with whichever of the `library:movies`, `library:tv` and
-        `library:anime` categories apply, and is sent with `Cache-Control: private, no-store`.
+        `library:anime` categories apply, and is sent with `Cache-Control: private, no-store`. A viewer who may use
+        external sources also gets the enabled catalogs of Stremio addons as `addoncat:*` categories with `group: list`.
+        A catalog with addons configured is `private, no-store` too.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
@@ -405,9 +407,9 @@ paths:
       tags: [Browse and discovery]
       summary: "Anime seasons, genres, studios and lists"
       description: >-
-        Starts with a `library:anime` category when the viewer's own library covers anime, unless the catalog is empty.
-        While any local library or media server is enabled, a catalog with categories is `Cache-Control: private,
-        no-store`.
+        Starts with a `library:anime` category when the viewer's own library covers anime, and ends with the viewer's
+        anime `addoncat:*` shelves, unless the catalog is empty. While any local library, media server or Stremio addon
+        is enabled, a catalog with categories is `Cache-Control: private, no-store`.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters: [{$ref: "#/components/parameters/Device"}, {$ref: "#/components/parameters/Profile"}]
@@ -430,7 +432,10 @@ paths:
         `library:{all,movies,tv,anime}`, or `library:{all,movies,tv,anime}:{recent,az}`). `device` lets a phone ask for
         a TV's `print_ready` badges; a TV bearer always means its own TV. `library:*` feeds list the viewer's own local
         and media-server titles, most recently added first unless `:az` or `sort` says otherwise. They are read live on
-        every request and sent with `Cache-Control: private, no-store`.
+        every request and sent with `Cache-Control: private, no-store`. `addoncat:<addon_id>:<type>:<catalog_id>` feeds
+        list one catalog of a Stremio addon, in the addon's order. The ID is at most 96 bytes; longer ones are never
+        offered. A viewer who may not use external sources gets an empty page, and the addon is not contacted. Replies
+        are `Cache-Control: private, no-store`.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
@@ -447,7 +452,7 @@ paths:
         "200":
           description: Feed page.
           content: {application/json: {schema: {$ref: "#/components/schemas/FeedPageResponse"}}}
-        "400": {$ref: "#/components/responses/BadRequest", description: "Unknown studio or network shelf, or an unknown `library:*` feed or `sort`."}
+        "400": {$ref: "#/components/responses/BadRequest", description: "Unknown studio or network shelf, an unknown `library:*` feed or `sort`, or an `addoncat:*` feed no configured addon serves."}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404":
@@ -4530,6 +4535,7 @@ components:
         origin: {type: string}
         has_streams: {type: boolean}
         has_subtitles: {type: boolean}
+        has_catalogs: {type: boolean, default: false}
         enabled: {type: boolean}
         importable: {type: boolean}
         default_selected: {type: boolean}

@@ -129,7 +129,8 @@ to say.
 ### Caching
 
 - Replies about a selected viewer, and every reply from `/api/v1/profiles` and `/api/v1/radar`, are
-  `Cache-Control: private, no-store`. So are `library:*` feeds and any discovery catalog that reflects a library.
+  `Cache-Control: private, no-store`. So are `library:*` and `addoncat:*` feeds and any discovery catalog that
+  reflects a library or an addon.
 - Plans, Watch Here, household and playback preferences, Saved, wrestling, and local, media-server and addon
   routes also add `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`. This covers their
   errors too, because even a refusal says something about the household.
@@ -533,6 +534,9 @@ When the viewer may use at least one local library or enabled media server, the 
 starts with whichever of the `library:movies`, `library:tv` and `library:anime` categories apply, and is sent with
 `Cache-Control: private, no-store`. Otherwise `library` is absent.
 
+A viewer who may use external sources also gets the enabled catalogs of Stremio addons as `addoncat:*` categories with
+`group: "list"`. A catalog with addons configured is `private, no-store` too.
+
 - **Auth:** Household.
 - **Query:** the `LensParams` fields, listed under [`POST /api/v1/discovery`](#post-apiv1discovery).
 - **Returns:** `200` `DiscoveryCatalog` or `DiscoveryPage`. `DiscoveryCatalog` without a query string, else
@@ -598,8 +602,8 @@ sending `next_cursor` back as `cursor`.
 ### `GET /api/v1/anime/discovery`
 
 **Anime seasons, genres, studios and lists.** Starts with a `library:anime` category when the viewer's own library
-covers anime, unless the catalog is empty. While any local library or media server is enabled, a catalog with
-categories is `Cache-Control: private, no-store`.
+covers anime, and ends with the viewer's anime `addoncat:*` shelves, unless the catalog is empty. While any local
+library, media server or Stremio addon is enabled, a catalog with categories is `Cache-Control: private, no-store`.
 
 - **Auth:** Household.
 - **Returns:** `200` `AnimeDiscoveryCatalog`.
@@ -617,6 +621,10 @@ categories is `Cache-Control: private, no-store`.
 `library:*` feeds list the viewer's own local and media-server titles, most recently added first unless `:az` or
 `sort` says otherwise. They are read live on every request and sent with `Cache-Control: private, no-store`.
 
+`addoncat:<addon_id>:<type>:<catalog_id>` feeds list one catalog of a Stremio addon, in the addon's order. The ID is at
+most 96 bytes; longer ones are never offered. A viewer who may not use external sources gets an empty page, and the
+addon is not contacted. Replies are `Cache-Control: private, no-store`.
+
 - **Auth:** Household.
 - **Query:**
   - `page` (number): 1-based page. Default `1`.
@@ -624,7 +632,8 @@ categories is `Cache-Control: private, no-store`.
   - `sort` (string): `recent` or `az`. Overrides the order in a `library:*` feed ID. Other feeds ignore it.
 - **Returns:** `200` `FeedPageResponse`.
 - **Errors:**
-  - `400` Unknown studio or network shelf, or an unknown `library:*` feed or `sort`.
+  - `400` Unknown studio or network shelf, an unknown `library:*` feed or `sort`, or an `addoncat:*` feed no
+    configured addon serves.
   - `404` Unknown wrestling feed, or the wrestling section is off.
   - `502` `UPSTREAM_ERROR`: the catalog provider failed.
 
@@ -2875,15 +2884,16 @@ are never returned.
 ### `POST /api/v1/setup/addons`
 
 **Add, update or remove an addon.** Omit `id` to add. `clear: true` with only `id` removes. HTTP setup accepts
-public HTTPS addons; add LAN addons on the Brain host. `timeout_ms` is 500 to 15000.
+public HTTPS addons; add LAN addons on the Brain host. `timeout_ms` is 500 to 15000. `catalogs` holds the
+`<type>:<catalog_id>` keys to show under Lists. It replaces the stored selection, and an empty list shows none.
 
 - **Auth:** Setup.
 - **Body:** `SetupAddonUpdateRequest`
 
   ```ts
   {
-    id?: string | null, name?: string | null, url?: string, timeout_ms?: number | null, clear?: boolean,
-    validate?: boolean, persist?: boolean
+    id?: string | null, name?: string | null, url?: string, timeout_ms?: number | null, catalogs?: string[],
+    clear?: boolean, validate?: boolean, persist?: boolean
   }
   ```
 

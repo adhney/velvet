@@ -20,7 +20,7 @@ An addon that returns torrent hashes needs a compatible playback provider config
 
 ## What to know before switching
 
-Connecting an addon doesn't import your Stremio account, addon list, saved titles, or watch history. Velvet uses supported stream and subtitle resources from the addons you add; it doesn't reproduce every Stremio addon feature.
+Connecting an addon doesn't import your Stremio account, addon list, saved titles, or watch history. Velvet uses supported stream, subtitle, and catalog resources from the addons you add; it doesn't reproduce every Stremio addon feature.
 
 Keep addon links private. They can contain account credentials. Enter them directly in Velvet's setup page.
 
