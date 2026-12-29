@@ -16,9 +16,10 @@
   <meta name="apple-mobile-web-app-title" content="Velvet">
   <link rel="icon" type="image/svg+xml" href="icons/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
-  <link rel="preload" href="fonts/plus-jakarta-sans-variable.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="fonts/fraunces-variable.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="fonts/jetbrains-mono-variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/plus-jakarta-sans-regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/plus-jakarta-sans-semibold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/fraunces-soft-semibold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/jetbrains-mono-medium.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="styles.css">
   <script src="app.js" defer></script>
@@ -263,9 +264,9 @@
               <button type="button" class="watch-fs-button watch-fs-skip" id="watch-fs-forward" aria-label="Forward 15 seconds">+15</button>
             </div>
             <div class="watch-fs-bottom">
+              <p class="watch-fs-times"><span class="watch-fs-time-left" id="watch-fs-pos">0:00</span><span class="watch-fs-time-right"><span id="watch-fs-dur">0:00</span><span class="watch-fs-rem" id="watch-fs-rem"></span></span></p>
               <input type="range" class="scrub watch-fs-scrub" id="watch-fs-scrub" min="0" max="1" step="1" value="0" aria-label="Playback position">
               <div class="watch-fs-row">
-                <p class="watch-fs-times"><span id="watch-fs-pos">0:00</span><span class="watch-fs-sep" aria-hidden="true"> / </span><span id="watch-fs-dur">0:00</span><span class="watch-fs-rem" id="watch-fs-rem"></span></p>
                 <button type="button" class="watch-fs-chip" id="watch-fs-subs" aria-haspopup="dialog" aria-controls="watch-subs-sheet">
                   <svg class="icon"><use href="#i-subs"/></svg><span>Subtitles</span>
                 </button>

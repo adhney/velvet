@@ -6033,7 +6033,7 @@ test("Stage 2 (#77): brand, motion, desktop theater stage, and PR #70 pull-to-re
   assert.ok(!/#48101a|#7b1e2e|#8f88e8|#8b7cff|#06050c/i.test(css), "no retired iris or v1 oxblood regression in styles.css");
   assert.ok(html.includes("wordmark-svg"), "wordmark-svg present in index.html");
   assert.ok(html.includes('id="idle-browse"'), "idle-browse CTA present inside now-idle");
-  assert.ok(html.includes("fonts/plus-jakarta-sans-variable.woff2"), "Plus Jakarta Sans preloaded in index.html");
+  assert.ok(html.includes("fonts/plus-jakarta-sans-regular.woff2"), "Plus Jakarta Sans preloaded in index.html");
   assert.ok(!html.includes("newsreader-regular.woff2"), "retired Newsreader preload removed from index.html");
 
   // Emil motion discipline: zero filter: brightness(), consolidated reduced-motion, keyboard-never-animates.
@@ -11631,4 +11631,30 @@ test("subtitle overlay DOM elements and Skip Intro / Retry controls are wired in
   assert.ok(remote.elementById("watch-retry-btn"), "watch-retry-btn exists in DOM");
   assert.ok(remote.elementById("watch-sub-size-pills"), "watch-sub-size-pills exists in DOM");
   assert.ok(remote.elementById("watch-sub-offset-val"), "watch-sub-offset-val exists in DOM");
+});
+
+test("TV typography and placement parity: static TV font cuts, zero faux-bold weights, and Cinema OSD order", () => {
+  const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const css = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+
+  for (const fontFile of [
+    "fonts/fraunces-soft-semibold.woff2",
+    "fonts/plus-jakarta-sans-regular.woff2",
+    "fonts/plus-jakarta-sans-semibold.woff2",
+    "fonts/plus-jakarta-sans-bold.woff2",
+    "fonts/jetbrains-mono-medium.woff2",
+  ]) {
+    assert.ok(css.includes(fontFile), "styles.css loads TV font " + fontFile);
+    assert.ok(fs.existsSync(new URL("./" + fontFile, import.meta.url)), "font file exists: " + fontFile);
+  }
+  assert.ok(html.includes("fonts/fraunces-soft-semibold.woff2"), "Fraunces Soft SemiBold preloaded");
+  assert.ok(html.includes("fonts/jetbrains-mono-medium.woff2"), "JetBrains Mono Medium preloaded");
+  assert.match(css, /font-synthesis-weight:\s*none;/, "faux-bold disabled for static TV cuts");
+  assert.ok(!/font:\s*(400|500|700)\s+[^;]+var\(--font-display\)/.test(css), "every display rule maps to Fraunces 600");
+  assert.ok(!/font:\s*(400|600|700)\s+[^;]+var\(--font-mono\)/.test(css), "every mono rule maps to JetBrains Mono 500");
+
+  const timesIdx = html.indexOf('class="watch-fs-times"');
+  const scrubIdx = html.indexOf('id="watch-fs-scrub"');
+  const rowIdx = html.indexOf('class="watch-fs-row"');
+  assert.ok(timesIdx > 0 && timesIdx < scrubIdx && scrubIdx < rowIdx, "OSD order: times -> scrub -> controls");
 });
