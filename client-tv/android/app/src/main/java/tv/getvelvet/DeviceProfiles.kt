@@ -53,6 +53,9 @@ data class CodecSupport(
 /** The physical width and height of one display mode, in pixels. */
 data class DisplayResolution(val width: Int, val height: Int)
 
+/** Live HDR formats advertised by the currently attached display. */
+data class DisplayHdrSupport(val hdr10: Boolean, val dolbyVision: Boolean)
+
 /** Pure, Android-free classification of an audio output sink. */
 enum class AudioSinkKind {
     HDMI_EARC,
@@ -225,6 +228,37 @@ object DeviceProfiles {
         model.equals("AFTMM", ignoreCase = true) || device.equals("mantis", ignoreCase = true)
 
     /**
+     * True when this device can decode Dolby Vision itself, whatever display is attached.
+     *
+     * [VelvetDeviceProfile.supportsDolbyVision] also needs a Dolby Vision display, because Brain
+     * ranks streams by it. The player gate must not: on an HDR10 TV a Profile 5 stream picked by
+     * hand has no HEVC base layer, so blocking its decoder would make it unplayable.
+     *
+     * @param probe reports a Dolby Vision decoder; not called for devices with a fixed answer.
+     */
+    fun hasDolbyVisionDecoder(model: String, device: String, probe: () -> Boolean): Boolean = when {
+        model.equals("AFTDCT31", ignoreCase = true) -> true
+        isShield(model, device) ->
+            shieldGeneration(device).let { it != Shield.FOSTER && it != Shield.DARCY } && probe()
+        isSabrina(model, device) -> true
+        isAftmm(model, device) -> false
+        else -> probe()
+    }
+
+    private fun isSabrina(model: String, device: String): Boolean =
+        model.equals("sabrina", ignoreCase = true) || device.equals("sabrina", ignoreCase = true)
+
+    /**
+     * The Brain's explicit Dolby Vision override implied by an [effective] policy, or null when it
+     * only echoes the [base] this TV registered. Only for a Brain too old to name the override.
+     *
+     * An override the [base] has since come to match (a DV-off TV moved to an HDR10 display) looks
+     * just like an echo, so [current] is kept until the Brain reports otherwise.
+     */
+    fun dolbyVisionOverride(current: Boolean?, base: Boolean, effective: Boolean): Boolean? =
+        effective.takeIf { it != base || it == current }
+
+    /**
      * Extracts `supports_dolby_vision` from a Brain effective `DeviceProfile` JSON payload.
      * Validates `device_id` when present and requires a literal JSON boolean so legacy/empty
      * responses return null ("keep local base").
@@ -236,6 +270,25 @@ object DeviceProfiles {
     }
 
     /**
+     * The Dolby Vision policy in [json], a `/register` response or this TV's `device_list` row, whose
+     * effective profile is [profile]. Null when it holds none for [expectedDeviceId].
+     */
+    fun parseDolbyVisionPolicy(
+        json: JSONObject,
+        profile: JSONObject?,
+        expectedDeviceId: String,
+    ): DolbyVisionPolicy? {
+        val reportedId = json.opt("device_id") as? String
+        if (reportedId != null && reportedId != expectedDeviceId) return null
+        return when (val override = json.opt("dolby_vision_override")) {
+            is Boolean -> DolbyVisionPolicy.Override(override)
+            JSONObject.NULL -> DolbyVisionPolicy.Override(null)
+            else -> profile?.let { parseEffectiveDolbyVision(it, expectedDeviceId) }
+                ?.let(DolbyVisionPolicy::Effective)
+        }
+    }
+
+    /**
      * @param model `Build.MODEL`
      * @param device `Build.DEVICE`. Chromecast with Google TV reports MODEL "Chromecast" and
      *   DEVICE "sabrina", so both have to be checked.
@@ -243,6 +296,7 @@ object DeviceProfiles {
      * @param audioCapabilities live audio route/passthrough probe, only consulted when
      *   [audioOverride] is unset/auto on non-`AFTDCT31` hardware.
      * @param displayModes active and supported physical modes, probed for HDMI dongles and unknown devices.
+     * @param displayHdr live HDR capabilities of the attached display, probed for HDMI dongles without waking MediaCodecList.
      */
     fun resolve(
         model: String,
@@ -251,6 +305,7 @@ object DeviceProfiles {
         probe: () -> CodecSupport,
         audioOverride: String? = null,
         audioCapabilities: () -> AudioRouteCapabilities? = { null },
+        displayHdr: () -> DisplayHdrSupport? = { null },
         displayModes: () -> List<DisplayResolution> = { emptyList() },
     ): VelvetDeviceProfile {
         val override = AudioOutput.fromWire(audioOverride)
@@ -278,7 +333,7 @@ object DeviceProfiles {
                 deviceId, shield?.let { "NVIDIA Shield TV (${it.label})" } ?: "NVIDIA Shield TV",
                 shield?.codename ?: model, resolution.width, resolution.height,
                 supportsHevc = true, supportsAv1 = false,
-                supportsDolbyVision = if (shield == Shield.FOSTER || shield == Shield.DARCY) false else codecs.dolbyVision,
+                supportsDolbyVision = hasDolbyVisionDecoder(model, device) { codecs.dolbyVision },
                 supportsHdr10 = codecs.hdr10, audioOutput = resolvedAudio,
                 maxBitrateMbps = if (remux) 120 else bitrateCapForHeight(resolution.height),
                 hasHi10pHw = false,
@@ -286,13 +341,15 @@ object DeviceProfiles {
         }
 
         return when {
-            model.equals("sabrina", ignoreCase = true) ||
-                device.equals("sabrina", ignoreCase = true) -> {
+            isSabrina(model, device) -> {
                 val resolution = highestResolution(displayModes(), fallback = DisplayResolution(3840, 2160))
+                val hdr = runCatching { displayHdr() }.getOrNull()
                 VelvetDeviceProfile(
                     deviceId, "Chromecast with Google TV", "sabrina", resolution.width, resolution.height,
-                    supportsHevc = true, supportsAv1 = false, supportsDolbyVision = true,
-                    supportsHdr10 = true, audioOutput = resolvedAudio,
+                    supportsHevc = true, supportsAv1 = false,
+                    supportsDolbyVision = hdr?.dolbyVision ?: true,
+                    supportsHdr10 = hdr?.hdr10 ?: true,
+                    audioOutput = resolvedAudio,
                     maxBitrateMbps = bitrateCapForHeight(resolution.height),
                 )
             }
@@ -300,11 +357,11 @@ object DeviceProfiles {
             else -> {
                 val codecs = probe()
                 val resolution = highestResolution(displayModes())
-                val dolbyVision = if (isAftmm(model, device)) false else codecs.dolbyVision
                 VelvetDeviceProfile(
                     deviceId, "Velvet TV ($model)", model, resolution.width, resolution.height,
                     supportsHevc = codecs.hevc, supportsAv1 = codecs.av1,
-                    supportsDolbyVision = dolbyVision, supportsHdr10 = codecs.hdr10,
+                    supportsDolbyVision = hasDolbyVisionDecoder(model, device) { codecs.dolbyVision },
+                    supportsHdr10 = codecs.hdr10,
                     audioOutput = resolvedAudio, maxBitrateMbps = bitrateCapForHeight(resolution.height),
                     hasHi10pHw = codecs.hi10pHw,
                 )
