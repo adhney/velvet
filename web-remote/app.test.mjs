@@ -11569,7 +11569,8 @@ test("ui polish: bottom toast placement, reviews desktop drawer, WebKit modal fl
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
   assert.match(css, /\.toast \{[^}]*inset: auto auto calc\(env\(safe-area-inset-bottom, 0px\) \+ var\(--modebar\) \+ 12px\) 50%;/s);
   assert.match(css, /\.sheet-body \{[^}]*flex: 1 1 auto;/s, "WebKit centered modals require auto flex-basis so dialog bodies do not collapse");
-  assert.match(css, /\.diag-toolbar \{[^}]*flex-wrap: wrap;/s, "diagnostics actions must wrap instead of clipping Copy JSON");
+  assert.match(css, /\.diag-toolbar \{[^}]*flex-wrap: nowrap;/s, "diagnostics toolbar must stay on a single row at every width");
+  assert.match(css, /\.diag-copy-icon \{[^}]*width: 44px;/s, "Copy JSON must be a compact 44px square icon button");
   assert.match(css, /\.search-status\[role="alert"\] \{[^}]*color: var\(--error\);/s, "pairing and lights-out alerts must use error styling");
   assert.match(css, /\.reviews-sheet,\s*\.setup-sheet \{/s, "reviews sheet must render as a right-edge drawer on desktop");
   assert.match(css, /\.watch-sheet-label \{[^}]*color: var\(--muted\);/s, "watch sheet section labels must use readable muted text color");
@@ -11601,4 +11602,33 @@ test("openSheet promotes an already-open toast above a new modal and restores fo
   const js = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
   assert.match(js, /sheetOpeners\.set\(dialog, active\)/);
   assert.match(js, /opener\.focus\(\{ preventScroll: true \}\)/);
+});
+
+test("TV-matched subtitle overlay: stage-scaled sizing, safe-area positioning, cue normalization, and single-row diagnostics", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const js = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
+  assert.match(css, /\.watch-sub-layer \{[^}]*container-type: size;/s, "subtitle overlay must scale with stage height via cqh");
+  assert.match(css, /--sub-size: clamp\(12\.5px, 4\.26cqh, 64px\);/, "default subtitle size must match TV 46/1080 ratio");
+  assert.match(css, /max-width: min\(109\.26cqh, 100%\);/, "subtitle max-width must match TV 1180/1080 ratio");
+  assert.match(css, /\.watch-stage\[data-fs-hud="true"\] \.watch-sub-layer \{ --sub-bottom: 19\.63cqh;/, "subtitles must lift to TV OSD_OPEN safe rect when fullscreen HUD is open");
+  assert.match(css, /\.watch-stage:not\(\[data-native-fs="true"\]\) \.watch-video::cue \{[^}]*opacity: 0 !important;/s, "native ::cue must be hidden when Velvet overlay is active");
+  assert.match(html, /id="watch-sub-size-pills"/, "subtitle sheet must mirror TV caption size controls");
+  assert.match(html, /id="watch-sub-offset-minus"/, "subtitle sheet must offer timing offset controls");
+  assert.match(html, /id="watch-skip-pill"/, "player stage must include Skip Intro pill");
+  assert.match(html, /id="watch-fs-truth"/, "fullscreen HUD must display quality Print");
+  assert.match(html, /id="diag-copy"[^>]*aria-label="Copy JSON"[^>]*title="Copy JSON"/, "Copy JSON must be an accessible icon button");
+  assert.match(js, /function buildSubtitleCueElement\(/, "subtitle cues must be normalized via safe DOM builder");
+  assert.match(js, /watch-stage"\)\?\.addEventListener\("pointermove"/, "desktop mouse movement in fullscreen must wake the HUD");
+});
+
+test("subtitle overlay DOM elements and Skip Intro / Retry controls are wired in Watch Here", async () => {
+  const remote = await titleRemote({});
+  assert.ok(remote.elementById("watch-sub-layer"), "watch-sub-layer exists in DOM");
+  assert.ok(remote.elementById("watch-sub-top"), "watch-sub-top band exists in DOM");
+  assert.ok(remote.elementById("watch-sub-bottom"), "watch-sub-bottom band exists in DOM");
+  assert.ok(remote.elementById("watch-skip-pill"), "watch-skip-pill exists in DOM");
+  assert.ok(remote.elementById("watch-retry-btn"), "watch-retry-btn exists in DOM");
+  assert.ok(remote.elementById("watch-sub-size-pills"), "watch-sub-size-pills exists in DOM");
+  assert.ok(remote.elementById("watch-sub-offset-val"), "watch-sub-offset-val exists in DOM");
 });

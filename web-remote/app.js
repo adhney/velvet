@@ -64,6 +64,8 @@
     timerStopped: false,
     rotate: 0,
     subId: -1,
+    lastSubId: -1,
+    subOffset: 0,
     subTouched: false, // the viewer chose subtitles by hand: never auto-pick over that
     subtitleClock: null, // timing of the active subtitle for the current soundtrack
     subOriginal: new Set(), // `sid|id` of subtitles the viewer wants as published
@@ -88,6 +90,11 @@
     audioBusy: false, // an audio switch is on its way to the brain
     hudTimer: 0, // hides the full-screen controls while the picture plays
     fsScrubbing: false,
+    buffering: false,
+    seekToastTimer: 0,
+    lastPointerHudAt: 0,
+    segments: [],
+    skippedSegs: new Set(),
     sending: false,
     busy: false,
     wakeLock: null,
@@ -3061,25 +3068,50 @@
    */
   function watchKey(event) {
     const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-    if (stageFullscreen() && $("watch-stage").dataset.fsHud !== "true" && ["m", "ArrowUp", "ArrowDown"].includes(key)) {
+    if (stageFullscreen() && $("watch-stage").dataset.fsHud !== "true" && ["ArrowUp", "ArrowDown"].includes(key)) {
       event.preventDefault();
       showHud();
       $("watch-fs-play")?.focus?.();
       return;
     }
+    if (key >= "0" && key <= "9" && watchDuration() > 0) {
+      event.preventDefault();
+      const pct = Number(key) * 10;
+      seekTitle((watchDuration() * pct) / 100);
+      showWatchSeekToast(`${pct}%`);
+      return;
+    }
+    const step = currentSeekStepSecs();
     const local = {
       " ": () => togglePlay(),
       k: () => togglePlay(),
-      ArrowLeft: () => seekBy(-15),
-      ArrowRight: () => seekBy(15),
+      ArrowLeft: () => { seekBy(-step); showWatchSeekToast(`−${step}s`); },
+      j: () => { seekBy(-step); showWatchSeekToast(`−${step}s`); },
+      ArrowRight: () => { seekBy(step); showWatchSeekToast(`+${step}s`); },
+      l: () => { seekBy(step); showWatchSeekToast(`+${step}s`); },
       f: () => { if (fullscreenSupported()) toggleFullscreen(); },
+      c: () => toggleSubtitlesShortcut(),
+      m: () => {
+        if (stageFullscreen() && $("watch-stage").dataset.fsHud !== "true") showHud();
+        watchVideo.muted = !watchVideo.muted;
+        showWatchSeekToast(watchVideo.muted ? "Muted" : "Unmuted");
+      },
+      ArrowUp: () => {
+        watchVideo.muted = false;
+        watchVideo.volume = Math.min(1, Math.round(((watchVideo.volume ?? 1) + 0.1) * 10) / 10);
+        showWatchSeekToast(`Volume ${Math.round(watchVideo.volume * 100)}%`);
+      },
+      ArrowDown: () => {
+        watchVideo.volume = Math.max(0, Math.round(((watchVideo.volume ?? 1) - 0.1) * 10) / 10);
+        showWatchSeekToast(`Volume ${Math.round(watchVideo.volume * 100)}%`);
+      },
     }[key];
     if (local) {
       event.preventDefault();
       local();
       return;
     }
-    if (["ArrowUp", "ArrowDown", "Enter", "Backspace", "h", "t"].includes(key)) event.preventDefault();
+    if (["Enter", "Backspace", "h", "t"].includes(key)) event.preventDefault();
   }
 
   /* ---------- Sheets ---------- */
@@ -15612,6 +15644,7 @@
       probeBtn.disabled = true;
       probeBtn.setAttribute("aria-busy", "true");
       setText(probeLabel, "Checking providers…");
+      setText($("diag-probe-label-short"), "Checking…");
     } else if (!diagnosticsData) {
       $("diag-loading").hidden = false;
     }
@@ -15756,6 +15789,7 @@
       node.dataset.subStream = prefs.subtitle_stream_styling || "velvet";
       node.dataset.subSfx = String(prefs.subtitle_speaker_sfx !== false);
     }
+    renderSubtitleOverlay();
   }
 
   function applyPlaybackPrefs(incoming) {
@@ -16320,10 +16354,26 @@
     }
   });
 
+  let diagCopyResetTimer = 0;
   $("diag-copy").addEventListener("click", async () => {
     if (!diagnosticsData) return;
     haptic();
     const ok = await copyString(JSON.stringify(diagnosticsData, null, 2));
+    if (ok) {
+      const btn = $("diag-copy");
+      const icon = $("diag-copy-icon");
+      if (btn?.dataset) btn.dataset.copied = "true";
+      setAttr(btn, "aria-label", "Copied");
+      setAttr(btn, "title", "Copied");
+      if (icon) icon.setAttribute("href", "#i-check");
+      clearTimeout(diagCopyResetTimer);
+      diagCopyResetTimer = setTimeout(() => {
+        if (btn?.dataset) delete btn.dataset.copied;
+        setAttr(btn, "aria-label", "Copy JSON");
+        setAttr(btn, "title", "Copy JSON");
+        if (icon) icon.setAttribute("href", "#i-copy");
+      }, 1800);
+    }
     toast(ok ? "Diagnostics JSON copied" : "Could not copy diagnostics JSON.");
   });
 
@@ -17900,7 +17950,9 @@
     watch.feeder?.destroy();
     watch.feeder = null;
     watch.lane = { kind: "handoff" };
-    setHold("Playback stalled here. You can keep watching in another app.");
+    setHold("Playback stalled here. You can retry or open it in another app.");
+    const retryBtn = $("watch-retry-btn");
+    if (retryBtn) retryBtn.hidden = false;
     renderWatch();
   }
 
@@ -18229,8 +18281,9 @@
   }
 
   function makeVttCue(entry, offset) {
-    const start = Math.max(0, entry.start - offset);
-    const end = Math.max(0, entry.end - offset);
+    const shift = Number(watch.subOffset) || 0;
+    const start = Math.max(0, entry.start + shift - offset);
+    const end = Math.max(0, entry.end + shift - offset);
     if (end <= start) return null;
     const cue = new globalThis.VTTCue(start, end, entry.text);
     if (entry.line) {
@@ -18561,6 +18614,251 @@
     }
   }
 
+  function resolveSubtitleBand(entry, streamStyling = "velvet") {
+    if (streamStyling !== "as_authored") return "bottom";
+    const line = entry?.line;
+    if (!line) return "bottom";
+    if (line.pct) return line.value < 25 ? "top" : "bottom";
+    return line.value >= 0 && line.value <= 2 ? "top" : "bottom";
+  }
+
+  function decodeHtmlEntities(text) {
+    return String(text || "")
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&nbsp;/g, " ");
+  }
+
+  /**
+   * Build safe DOM nodes for one normalized subtitle cue (mirrors CaptionNormalizer.kt):
+   * strips gaudy inline VTT/HTML paint (<font>, <c.*>, {\...}) while preserving <i>/<em>/<b>
+   * and Velvet semantic SFX ([...], (...)) and speaker labels (NAME:).
+   */
+  function buildSubtitleCueElement(rawText, { align = null, streamStyling = "velvet", speakerSfx = true, highContrast = false } = {}) {
+    const box = element("div", "watch-sub-cue");
+    if (streamStyling === "as_authored" && (align === "left" || align === "start")) box.dataset.align = "left";
+    else if (streamStyling === "as_authored" && (align === "right" || align === "end")) box.dataset.align = "right";
+    const semantic = streamStyling === "velvet" && speakerSfx && !highContrast;
+    // Strip ASS brace tags and non-semantic VTT/HTML tags, keeping only <i>/<em>/<b> markers.
+    const cleaned = String(rawText || "")
+      .replace(/\{[^}]*\}/g, "")
+      .replace(/<\/?(?!(?:i|em|b)\b)[a-z][^>]*>/gi, "");
+    const lines = cleaned.split("\n").map((l) => l.trim()).filter(Boolean);
+    lines.forEach((line, idx) => {
+      if (idx > 0) box.append(document.createTextNode("\n"));
+      const plainLine = decodeHtmlEntities(line.replace(/<\/?(?:i|em|b)>/gi, "")).trim();
+      if (semantic && (/^\[[^\]]+\]$/.test(plainLine) || /^\([^)]+\)$/.test(plainLine))) {
+        box.append(element("span", "watch-sub-sfx", plainLine));
+        return;
+      }
+      let rest = line;
+      if (semantic) {
+        const spk = /^((?:[A-Z][A-Z0-9 .'-]{1,22}):)\s+(.*)$/.exec(rest);
+        if (spk) {
+          box.append(element("span", "watch-sub-speaker", decodeHtmlEntities(spk[1]) + " "));
+          rest = spk[2];
+        }
+      }
+      const tokenRe = /<(\/?)(i|em|b)>/gi;
+      let italic = false;
+      let bold = false;
+      let cursor = 0;
+      let m;
+      const pushRun = (seg) => {
+        const decoded = decodeHtmlEntities(seg);
+        if (!decoded) return;
+        if (italic && bold) {
+          const bNode = document.createElement("b");
+          const iNode = document.createElement("i");
+          iNode.textContent = decoded;
+          bNode.append(iNode);
+          box.append(bNode);
+        } else if (italic) {
+          const iNode = document.createElement("i");
+          iNode.textContent = decoded;
+          box.append(iNode);
+        } else if (bold) {
+          const bNode = document.createElement("b");
+          bNode.textContent = decoded;
+          box.append(bNode);
+        } else {
+          box.append(document.createTextNode(decoded));
+        }
+      };
+      while ((m = tokenRe.exec(rest)) !== null) {
+        if (m.index > cursor) pushRun(rest.slice(cursor, m.index));
+        const closing = m[1] === "/";
+        const tag = m[2].toLowerCase();
+        if (tag === "b") bold = !closing;
+        else italic = !closing;
+        cursor = tokenRe.lastIndex;
+      }
+      if (cursor < rest.length) pushRun(rest.slice(cursor));
+    });
+    return box;
+  }
+
+  function activeOverlayEntries() {
+    if (!watch.session || watch.subId < 0) return [];
+    const shift = Number(watch.subOffset) || 0;
+    const now = titleTime();
+    if (watch.subState.subId === watch.subId && watch.subState.cuesByKey.size > 0) {
+      const hits = [];
+      for (const entry of watch.subState.cuesByKey.values()) {
+        const s = entry.start + shift;
+        const e = entry.end + shift;
+        if (now >= s && now < e) hits.push(entry);
+      }
+      return hits;
+    }
+    const list = watchVideo.textTracks;
+    if (!list) return [];
+    const hits = [];
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      if (t?.mode !== "showing" || !t.activeCues) continue;
+      for (let j = 0; j < t.activeCues.length; j++) {
+        const c = t.activeCues[j];
+        if (!c?.text) continue;
+        const line = typeof c.line === "number" && Number.isFinite(c.line)
+          ? { value: c.line, pct: c.snapToLines === false }
+          : null;
+        hits.push({ text: c.text, line, align: c.align || null });
+      }
+    }
+    return hits;
+  }
+
+  function renderSubtitleOverlay() {
+    const layer = $("watch-sub-layer");
+    const topBand = $("watch-sub-top");
+    const bottomBand = $("watch-sub-bottom");
+    if (!layer || !topBand || !bottomBand) return;
+    const entries = activeOverlayEntries();
+    if (!entries.length) {
+      if (topBand.children?.length) topBand.replaceChildren();
+      if (bottomBand.children?.length) bottomBand.replaceChildren();
+      if (layer.dataset) layer.dataset.hasBottom = "false";
+      return;
+    }
+    const prefs = sessionPrefs();
+    const opts = {
+      streamStyling: prefs.subtitle_stream_styling || "velvet",
+      speakerSfx: prefs.subtitle_speaker_sfx !== false,
+      highContrast: (prefs.subtitle_style || "minimal") === "high_contrast",
+    };
+    const topNodes = [];
+    const bottomNodes = [];
+    for (const entry of entries) {
+      const node = buildSubtitleCueElement(entry.text, { ...opts, align: entry.align });
+      if (!node.textContent?.trim()) continue;
+      if (resolveSubtitleBand(entry, opts.streamStyling) === "top") topNodes.push(node);
+      else bottomNodes.push(node);
+    }
+    topBand.replaceChildren(...topNodes);
+    bottomBand.replaceChildren(...bottomNodes);
+    if (layer.dataset) layer.dataset.hasBottom = String(bottomNodes.length > 0);
+  }
+
+  function showWatchSeekToast(text) {
+    const el = $("watch-seek-toast");
+    if (!el) return;
+    setText(el, text);
+    el.hidden = false;
+    clearTimeout(watch.seekToastTimer);
+    watch.seekToastTimer = setTimeout(() => { el.hidden = true; }, 1100);
+  }
+
+  function setSubtitleOffset(nextOffset) {
+    const clamped = Math.max(-10, Math.min(10, Math.round(nextOffset * 10) / 10));
+    watch.subOffset = Math.abs(clamped) < 0.01 ? 0 : clamped;
+    rebaseScriptSubtitles();
+    renderSubtitleOverlay();
+    renderSubsAppearanceControls();
+  }
+
+  function toggleSubtitlesShortcut() {
+    const subs = watch.session?.subtitles || [];
+    if (!subs.length) {
+      showWatchSeekToast("No subtitles");
+      return;
+    }
+    if (watch.subId >= 0) {
+      watch.lastSubId = watch.subId;
+      chooseSubtitle(-1);
+      showWatchSeekToast("Subtitles off");
+    } else {
+      const target = subs.find((s) => s.id === watch.lastSubId) || subs[0];
+      chooseSubtitle(target.id);
+      showWatchSeekToast(`Subtitles: ${target.label || languageName(target.lang) || "On"}`);
+    }
+  }
+
+  async function fetchWatchSegments(session) {
+    watch.segments = [];
+    watch.skippedSegs = new Set();
+    updateSkipPill(0);
+    if (!session) return;
+    if (sessionPrefs().skip_segments === "off") return;
+    const season = Number.isInteger(session.season) && session.season > 0 ? session.season : null;
+    const episode = Number.isInteger(session.episode) && session.episode > 0 ? session.episode : null;
+    if (!season || !episode) return;
+    let tmdbId = Number.isInteger(session.tmdb_id) && session.tmdb_id > 0 ? session.tmdb_id : null;
+    if (!tmdbId && typeof session.media_id === "string") {
+      const m = /^(?:series|tv|show|anime)(?::tmdb)?:(d+)$/i.exec(session.media_id);
+      if (m) tmdbId = Number(m[1]);
+    }
+    if (!tmdbId) return;
+    const sid = session.sid;
+    try {
+      const res = await getJson(`/api/v1/series/${tmdbId}/season/${season}/episode/${episode}/segments`);
+      if (watch.session?.sid !== sid) return;
+      const list = Array.isArray(res?.segments) ? res.segments : (Array.isArray(res) ? res : []);
+      watch.segments = list
+        .map((s) => ({
+          kind: String(s.kind || s.type || "intro").toLowerCase(),
+          start: Number(s.start_secs ?? s.start ?? NaN),
+          end: Number(s.end_secs ?? s.end ?? NaN),
+          label: cleanString(s.label) || "",
+        }))
+        .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end - s.start >= 3 && (s.kind === "intro" || s.kind === "opening" || s.kind === "recap"));
+      updateSkipPill(titleTime());
+    } catch { /* segments optional on 0.6.0 */ }
+  }
+
+  function activeSkipSegment(pos) {
+    if (!watch.session || !watch.segments.length || sessionPrefs().skip_segments === "off") return null;
+    for (const seg of watch.segments) {
+      if (pos >= seg.start && pos < seg.end - 2) return seg;
+    }
+    return null;
+  }
+
+  function updateSkipPill(pos) {
+    const pill = $("watch-skip-pill");
+    if (!pill) return;
+    const seg = activeSkipSegment(pos);
+    if (!seg) {
+      pill.hidden = true;
+      return;
+    }
+    const key = `${seg.kind}:${seg.start}`;
+    if (sessionPrefs().skip_segments === "auto" && !watch.skippedSegs.has(key)) {
+      watch.skippedSegs.add(key);
+      seekTitle(seg.end);
+      showWatchSeekToast(seg.kind === "recap" ? "Skipped recap" : "Skipped intro");
+      pill.hidden = true;
+      return;
+    }
+    const isAnime = String(watch.session?.media_id || "").startsWith("anime:") || String(watch.session?.media_id || "").startsWith("al:");
+    const label = seg.label || (seg.kind === "recap" ? "Skip recap" : (isAnime ? "Skip opening" : "Skip intro"));
+    setText($("watch-skip-label"), label);
+    pill.hidden = false;
+  }
+
   function applySubs() {
     const scriptTrack = watch.subTrack || null;
     const wantTrack = scriptTrack && watch.subState.subId >= 0
@@ -18576,6 +18874,7 @@
       }
     }
     if (wantTrack) wantTrack.mode = watch.subId >= 0 ? "showing" : "disabled";
+    renderSubtitleOverlay();
   }
 
   async function refreshSessionInfo(session) {
@@ -19011,6 +19310,13 @@
     watch.timerStopped = false;
     watch.resumeAt = null;
     watch.subId = -1;
+    watch.lastSubId = -1;
+    watch.subOffset = 0;
+    watch.buffering = false;
+    watch.segments = [];
+    watch.skippedSegs = new Set();
+    if ($("watch-retry-btn")) $("watch-retry-btn").hidden = true;
+    if ($("watch-skip-pill")) $("watch-skip-pill").hidden = true;
     watch.activeTrackEl = null;
     watch.subTouched = false;
     watch.subOriginal.clear();
@@ -19029,6 +19335,7 @@
     attachSession(watch.session);
     render();
     refreshSessionInfo(watch.session);
+    fetchWatchSegments(watch.session);
   }
 
   function claimHere() {
@@ -19246,6 +19553,13 @@
     watch.sending = false;
     watch.sleep = { step: "off", until: 0, bookmark: null, timer: 0 };
     watch.fsScrubbing = false;
+    watch.subOffset = 0;
+    watch.buffering = false;
+    watch.segments = [];
+    watch.skippedSegs = new Set();
+    if ($("watch-retry-btn")) $("watch-retry-btn").hidden = true;
+    if ($("watch-skip-pill")) $("watch-skip-pill").hidden = true;
+    renderSubtitleOverlay();
     for (const id of ["watch-audio-sheet", "watch-subs-sheet"]) if ($(id).open) $(id).close();
     setHud(false);
     setHold("");
@@ -19632,6 +19946,47 @@
       }));
     }
     $("watch-subs-list").replaceChildren(...rows);
+    renderSubsAppearanceControls();
+  }
+
+  function applyQuickSubPref(key, value) {
+    watch.prefs = { ...sessionPrefs(), [key]: value };
+    applySubtitleAppearanceToStage();
+    renderSubsAppearanceControls();
+    if (profiles.id !== "guest" && viewerIdFor(watch.audience) === profiles.id) {
+      patchPlaybackPrefs({ [key]: value });
+    }
+  }
+
+  function renderSubsAppearanceControls() {
+    const prefs = sessionPrefs();
+    const mountPills = (id, key, options) => {
+      const box = $(id);
+      if (!box) return;
+      const current = prefs[key] || options[0][0];
+      box.replaceChildren(...options.map(([val, label]) => {
+        const btn = element("button", "watch-sub-pill", label);
+        btn.type = "button";
+        btn.setAttribute("role", "radio");
+        btn.setAttribute("aria-checked", String(current === val));
+        btn.addEventListener("click", (e) => {
+          e?.stopPropagation?.();
+          haptic();
+          applyQuickSubPref(key, val);
+        });
+        return btn;
+      }));
+    };
+    mountPills("watch-sub-size-pills", "subtitle_size", [["small", "Small"], ["default", "Default"], ["large", "Large"]]);
+    mountPills("watch-sub-style-pills", "subtitle_style", [["minimal", "Minimal"], ["glass", "Glass"], ["cinema", "Cinema"], ["high_contrast", "High"]]);
+    mountPills("watch-sub-pos-pills", "subtitle_position", [["low", "Low"], ["default", "Default"], ["raised", "Raised"]]);
+    const valEl = $("watch-sub-offset-val");
+    if (valEl) {
+      const o = Number(watch.subOffset) || 0;
+      setText(valEl, `${o > 0 ? "+" : ""}${o.toFixed(1)}s`);
+    }
+    const resetEl = $("watch-sub-offset-reset");
+    if (resetEl) resetEl.hidden = Math.abs(Number(watch.subOffset) || 0) < 0.01;
   }
 
   async function openSubsSheet() {
@@ -19980,6 +20335,9 @@
 
   /** Every way a screen can leave full screen keeps the button honest and frees the rotation lock. */
   function onFullscreenChange() {
+    const fsStage = $("watch-stage");
+    if (fsStage?.dataset) fsStage.dataset.nativeFs = String(Boolean(watchVideo?.webkitDisplayingFullscreen));
+    renderSubtitleOverlay();
     if (!isFullscreen()) {
       unlockOrientation();
       if (watch.fsScrubbing) {
@@ -20031,6 +20389,11 @@
     setAttr(fsScrub, "aria-valuetext", `${clock(fsShown)} of ${clock(duration)}`);
     setText($("watch-fs-pos"), clock(fsShown));
     setText($("watch-fs-dur"), duration > 0 ? clock(duration) : "");
+    const remEl = $("watch-fs-rem");
+    if (remEl) {
+      const remMins = duration > 0 ? Math.max(0, Math.ceil((duration - fsShown) / 60)) : 0;
+      setText(remEl, duration > 0 && remMins > 0 ? `· ${remMins >= 60 ? `${Math.floor(remMins / 60)}h ${remMins % 60}m` : `${remMins}m`} left` : "");
+    }
     const playing = watchVideo.paused === false;
     setText($("watch-ends"), playing && duration > position ? `Ends at ${timeFmt.format(new Date(Date.now() + (duration - position) * 1000))}` : "");
     const sleepLabel = sleepChipValue(watch.sleep, Date.now(), isMovieSession(watch.session));
@@ -20115,6 +20478,8 @@
     setAttr($("watch-fs-subs"), "aria-label", `Subtitles: ${subsValue}`);
     setText($("watch-fs-title"), session?.title || watch.opening?.title || "");
     setText($("watch-fs-subtitle"), session?.subtitle || watch.opening?.subtitle || "");
+    setText($("watch-fs-truth"), session?.truth || "");
+    if ($("watch")?.dataset) $("watch").dataset.buffering = String(Boolean(watch.buffering));
     setAttr($("watch-fs-play-icon"), "href", paused ? "#i-play" : "#i-pause");
     setAttr($("watch-fs-play"), "aria-label", playLabel);
     for (const id of ["watch-fs-play", "watch-fs-back", "watch-fs-forward", "watch-fs-scrub"]) $(id).disabled = !session || handoff;
@@ -20229,6 +20594,7 @@
         probeBtn.removeAttribute("aria-busy");
       }
       setText($("diag-probe-label"), "Run live provider checks");
+      setText($("diag-probe-label-short"), "Run checks");
     }
     $("diag-content")?.replaceChildren();
     $("diag-copy").disabled = true;
@@ -21600,6 +21966,34 @@
   $("watch-fs-forward").addEventListener("click", pokeHud(() => { haptic(); seekBy(currentSeekStepSecs()); }));
   $("watch-fs-subs").addEventListener("click", (event) => { event?.stopPropagation?.(); openSubsSheet(); });
   $("watch-fs-audio").addEventListener("click", (event) => { event?.stopPropagation?.(); openAudioSheet(); });
+  $("watch-stage")?.addEventListener("pointermove", (event) => {
+    if (event?.pointerType === "touch" || !stageFullscreen()) return;
+    const now = Date.now();
+    if (now - watch.lastPointerHudAt < 250) return;
+    watch.lastPointerHudAt = now;
+    showHud();
+  });
+  $("watch-skip-pill")?.addEventListener("click", (event) => {
+    event?.stopPropagation?.();
+    const seg = activeSkipSegment(titleTime());
+    if (!seg) return;
+    haptic();
+    watch.skippedSegs.add(`${seg.kind}:${seg.start}`);
+    seekTitle(seg.end);
+    showWatchSeekToast(seg.kind === "recap" ? "Skipped recap" : "Skipped intro");
+    updateSkipPill(seg.end);
+  });
+  $("watch-retry-btn")?.addEventListener("click", (event) => {
+    event?.stopPropagation?.();
+    if (!watch.session) return;
+    haptic();
+    $("watch-retry-btn").hidden = true;
+    setHold("Retrying…");
+    resumeHere(titleTime(), { autoplay: true, recoveryUsed: false });
+  });
+  $("watch-sub-offset-minus")?.addEventListener("click", (e) => { e?.stopPropagation?.(); haptic(); setSubtitleOffset((watch.subOffset || 0) - 0.5); });
+  $("watch-sub-offset-plus")?.addEventListener("click", (e) => { e?.stopPropagation?.(); haptic(); setSubtitleOffset((watch.subOffset || 0) + 0.5); });
+  $("watch-sub-offset-reset")?.addEventListener("click", (e) => { e?.stopPropagation?.(); haptic(); setSubtitleOffset(0); });
   $("watch-night").addEventListener("click", (event) => { event?.stopPropagation?.(); toggleNightMix(); });
   $("watch-night-inline").addEventListener("click", (event) => { event?.stopPropagation?.(); toggleNightMix(); });
   (() => {
@@ -21648,8 +22042,8 @@
   for (const type of ["fullscreenchange", "webkitfullscreenchange"]) document.addEventListener(type, onFullscreenChange);
   // iPhone Safari's native video player announces itself on the <video>, not the document.
   for (const type of ["webkitbeginfullscreen", "webkitendfullscreen"]) watchVideo.addEventListener(type, onFullscreenChange);
-  $("watch-back").addEventListener("click", () => { haptic(); seekBy(-currentSeekStepSecs()); });
-  $("watch-forward").addEventListener("click", () => { haptic(); seekBy(currentSeekStepSecs()); });
+  $("watch-back").addEventListener("click", () => { haptic(); const s = currentSeekStepSecs(); seekBy(-s); showWatchSeekToast(`−${s}s`); });
+  $("watch-forward").addEventListener("click", () => { haptic(); const s = currentSeekStepSecs(); seekBy(s); showWatchSeekToast(`+${s}s`); });
   $("watch-subs-search")?.addEventListener("click", () => { haptic(); searchOnlineSubtitles(); });
   $("watch-stop").addEventListener("click", () => { haptic(); stopWatching(); });
   $("watch-sleep").addEventListener("click", cycleSleep);
@@ -21702,6 +22096,8 @@
     applyPendingSeek();
     sampleWatchTime(watchMedia);
     pokeSubtitles({ sought: true });
+    renderSubtitleOverlay();
+    updateSkipPill(titleTime());
     awaitWatchFrame();
   });
   watchVideo.addEventListener("progress", () => applyPendingSeek());
@@ -21713,6 +22109,8 @@
     watch.feeder?.poke();
     applyPendingSeek();
     pokeSubtitles();
+    renderSubtitleOverlay();
+    updateSkipPill(titleTime());
     watchProgress();
     awaitWatchFrame();
     renderWatchTimes();
@@ -21724,8 +22122,12 @@
     if (watchMedia) watchMedia.sample = null;
     clearTimeout(watch.holdTimer);
     watch.holdTimer = setTimeout(() => {
-      if (watch.session && !watch.hold) setHold("Loading…");
-    }, 700);
+      if (watch.session && !watch.hold) {
+        watch.buffering = true;
+        if ($("watch")?.dataset) $("watch").dataset.buffering = "true";
+        setHold("Loading…");
+      }
+    }, 450);
   });
   watchVideo.addEventListener("playing", () => {
     if (!watchMedia || watchMedia.resuming || watchMedia.failed) return;
@@ -21736,7 +22138,9 @@
     applyPendingSeek();
     sampleWatchTime(watchMedia);
     clearTimeout(watch.holdTimer);
-    if (watch.hold === "Loading…" || watch.hold === "Getting it ready…" || watch.hold === "Tap play to start" || watch.hold.startsWith("Playing on ")) setHold("");
+    watch.buffering = false;
+    if ($("watch-retry-btn")) $("watch-retry-btn").hidden = true;
+    if (watch.hold === "Loading…" || watch.hold === "Retrying…" || watch.hold === "Getting it ready…" || watch.hold === "Tap play to start" || watch.hold.startsWith("Playing on ")) setHold("");
     if (watch.session) setMediaSession(watch.session);
     setMediaSessionPlaybackState("playing");
     recordWatchDiag("playing");
