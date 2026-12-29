@@ -482,9 +482,10 @@ pub(crate) fn meta_to_media_item(meta: WireMeta, fallback_kind: MediaKind) -> Op
         .name
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(256).collect())
-        .unwrap_or_else(|| media_id.clone());
+        .filter(|s| !s.is_empty())?
+        .chars()
+        .take(256)
+        .collect();
     let year = meta.release_info.as_deref().and_then(parse_release_year);
     let overview = meta
         .description
@@ -712,16 +713,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kitsu.id, "anime:kitsu-7442");
-        assert!(
-            meta_to_media_item(
-                WireMeta {
-                    id: Some("junk".into()),
-                    ..Default::default()
-                },
-                MediaKind::Movie
-            )
-            .is_none()
-        );
+        // An entry without a name would overwrite the title of a known card.
+        for (id, name) in [("junk", Some("Junk")), ("tmdb:603", None)] {
+            let meta = WireMeta {
+                id: Some(id.into()),
+                name: name.map(Into::into),
+                ..Default::default()
+            };
+            assert!(meta_to_media_item(meta, MediaKind::Movie).is_none(), "{id}");
+        }
     }
 
     #[test]
