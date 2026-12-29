@@ -33,6 +33,16 @@ const MAX_METAS: usize = crate::MAX_GUEST_LIST_ITEMS;
 /// buffer, so a longer id would come back cut off and unknown.
 const MAX_FEED_ID_BYTES: usize = 96;
 
+/// What a feed id resolves to: how its shelf is listed and where it reads from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddonCatalogFeed {
+    pub title: String,
+    /// Velvet discovery section: `movies`, `tv`, or `anime`.
+    pub section: String,
+    /// Opaque tag of the addon URL, so cached pages of another URL never match.
+    pub source: String,
+}
+
 /// One resolved catalog shelf: the addon that serves it and the descriptor
 /// from that addon's manifest.
 #[derive(Debug, Clone)]
@@ -960,31 +970,16 @@ mod tests {
         assert!(!cats_json.contains("catalog.example.com/SECRET"));
 
         let feed = &cats[0].id;
-        let items = host
-            .fetch_addon_catalog_feed(feed, 1)
-            .await
-            .unwrap()
-            .unwrap()
-            .items;
+        let items = host.fetch_addon_catalog_feed(feed, 1).await.unwrap().items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "movie:tt0111161");
         assert_eq!(items[0].ids.imdb.as_deref(), Some("tt0111161"));
         let items_json = serde_json::to_string(&items).unwrap();
         assert!(!items_json.contains("SECRET_PATH"));
 
-        assert!(
-            host.fetch_addon_catalog_feed("addoncat:missing:movie:top", 1)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("unknown addon catalog")
-        );
-        assert!(
-            host.fetch_addon_catalog_feed("trending_movies", 1)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        for unknown in ["addoncat:missing:movie:top", "trending_movies"] {
+            assert!(host.fetch_addon_catalog_feed(unknown, 1).await.is_none());
+        }
     }
 
     #[tokio::test]

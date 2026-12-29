@@ -773,9 +773,14 @@ pub(crate) async fn fetch_library_feed_page(
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use axum::extract::{Path as AxumPath, Request};
     use axum::http::StatusCode;
+    use axum::middleware::Next;
+    use axum::{Json, Router, routing::get};
+    use serde_json::json;
     use velvet_db::adapters::{AdapterItem, AdapterItemUpdate, AdapterScope};
     use velvet_db::local::{FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalUnit};
     use velvet_db::profiles::StoredProfile;
@@ -1818,5 +1823,187 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A loopback Stremio addon that counts every request it gets. Each path
+    /// prefix is its own addon URL, and names the title its catalogs list.
+    async fn catalog_addon() -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let manifest = async || {
+            Json(json!({
+                "id": "catalogs",
+                "name": "Catalogs",
+                "resources": ["catalog"],
+                "catalogs": [
+                    {"type": "anime", "id": "trending", "name": "Trending Anime"},
+                    {"type": "anime", "id": "disabled", "name": "Disabled Anime"},
+                    {"type": "movie", "id": "movies", "name": "Regional Movies"}
+                ]
+            }))
+        };
+        let catalog = async |AxumPath((title, _)): AxumPath<(String, String)>| {
+            Json(json!({"metas": [{"id": "tt0000001", "type": "movie", "name": title}]}))
+        };
+        let counted = hits.clone();
+        let addon = Router::new()
+            .route("/{title}/manifest.json", get(manifest))
+            .route("/{title}/catalog/{*rest}", get(catalog))
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    next.run(req)
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, addon).await;
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn catalog_addon_secrets(url: String) -> SecretConfig {
+        SecretConfig {
+            addons: [(
+                "shelves".to_owned(),
+                velvet_plugins::AddonSecret {
+                    url,
+                    allow_private_network: true,
+                    catalogs: Some(vec!["anime:trending".into(), "movie:movies".into()]),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    /// Shelves appear once the background manifest read has finished.
+    async fn wait_for_addon_shelves(state: &BrainState) {
+        for _ in 0..250 {
+            if !state.plugins.addon_catalog_categories().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("addon manifest never became warm");
+    }
+
+    #[tokio::test]
+    async fn viewers_without_external_sources_never_reach_addon_catalogs() {
+        let (addon, hits) = catalog_addon().await;
+        let secrets = catalog_addon_secrets(format!("{addon}/title/manifest.json"));
+        let (base, state, dir) = test_server(vec![], secrets).await;
+        wait_for_addon_shelves(&state).await;
+        state
+            .db
+            .create_work(&velvet_proto::WorkRecord::new(
+                velvet_proto::EntityKind::Series,
+                velvet_proto::WorkDomain::Anime,
+                "Example Anime",
+            ))
+            .await
+            .unwrap();
+        let fetch = async |path: &str| {
+            let resp = reqwest::Client::new()
+                .get(format!("{base}{path}"))
+                .header("x-velvet-device", "fire")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                resp.headers()["cache-control"],
+                "private, no-store",
+                "{path}"
+            );
+            resp.text().await.unwrap()
+        };
+        let feed = "/api/v1/feed/addoncat:shelves:movie:movies";
+        assert!(fetch("/api/v1/discovery").await.contains("Regional Movies"));
+
+        let everyone = Profile::everyone();
+        let library_only = Profile {
+            id: "profile:library-only".into(),
+            source_policy: SourcePolicy {
+                allow_external_sources: false,
+                ..everyone.source_policy.clone()
+            },
+            ..everyone
+        };
+        let (conn, _rx) = state.hub.connect().unwrap();
+        let tv = velvet_proto::DeviceProfile::fire_tv_aftdct31("fire");
+        assert!(state.hub.register_device(conn, tv));
+        assert!(state.hub.set_audience("fire", library_only.audience()));
+        state
+            .db
+            .store_profile(&StoredProfile {
+                profile: library_only,
+                playback: PlaybackPrefs::default(),
+            })
+            .await
+            .unwrap();
+        let before = hits.load(Ordering::SeqCst);
+        for path in ["/api/v1/discovery", "/api/v1/anime/discovery"] {
+            let body = fetch(path).await;
+            assert!(!body.contains("addoncat:"), "{path}: {body}");
+            assert!(!body.contains("Regional Movies"), "{path}: {body}");
+        }
+        let page: FeedPageResponse = serde_json::from_str(&fetch(feed).await).unwrap();
+        assert!(page.items.is_empty() && !page.has_more);
+        assert_eq!(hits.load(Ordering::SeqCst), before, "no addon request");
+        let cached = state
+            .db
+            .kv_keys_with_prefix(&crate::series::addon_feed_page_prefix("shelves"))
+            .await
+            .unwrap();
+        assert!(cached.is_empty(), "no cached page: {cached:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn changing_an_addon_url_drops_its_cached_catalog_pages() {
+        let (addon, hits) = catalog_addon().await;
+        let secrets = catalog_addon_secrets(format!("{addon}/old/manifest.json"));
+        let (base, state, dir) = test_server(vec![], secrets).await;
+        wait_for_addon_shelves(&state).await;
+        let titles = async || -> Vec<String> {
+            let page: FeedPageResponse =
+                reqwest::get(format!("{base}/api/v1/feed/addoncat:shelves:movie:movies"))
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+            page.items.into_iter().map(|item| item.title).collect()
+        };
+        let prefix = crate::series::addon_feed_page_prefix("shelves");
+        assert_eq!(titles().await, ["old"]);
+        let before = hits.load(Ordering::SeqCst);
+        assert_eq!(titles().await, ["old"]);
+        assert_eq!(hits.load(Ordering::SeqCst), before, "served from the cache");
+        let old_rows = state.db.kv_keys_with_prefix(&prefix).await.unwrap();
+        assert_eq!(old_rows.len(), 1);
+
+        state.publish_secrets(catalog_addon_secrets(format!("{addon}/new/manifest.json")));
+        assert!(
+            !state
+                .feed_pages
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|key| key.starts_with(&prefix)),
+            "memory keeps no page of the old addon"
+        );
+        assert_eq!(titles().await, ["new"]);
+        for _ in 0..250 {
+            if state.db.kv_get(&old_rows[0]).await.unwrap().is_none() {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the old addon's cached page was kept");
     }
 }

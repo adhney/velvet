@@ -1226,24 +1226,12 @@ async fn feed_page(
             "unknown studio or network shelf",
         ));
     }
-    if velvet_plugins::is_addon_catalog_feed(&feed)
-        && state.plugins.addon_catalog_feed_meta(&feed).await.is_none()
-    {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "unknown addon catalog feed",
-        ));
+    if velvet_plugins::is_addon_catalog_feed(&feed) {
+        return addon_feed_page(&state, &feed, params.page.unwrap_or(1)).await;
     }
     let mut page = crate::series::fetch_feed_page(&state, &feed, params.page.unwrap_or(1))
         .await
-        .map_err(|err| {
-            let msg = err.to_string();
-            if msg.contains("unknown addon catalog") {
-                api_error(StatusCode::BAD_REQUEST, err)
-            } else {
-                api_error(StatusCode::BAD_GATEWAY, err)
-            }
-        })?;
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
     state
         .filter_cards(&state.content_profile().await?, vec![&mut page.items])
         .await?;
@@ -1257,6 +1245,36 @@ async fn feed_page(
         return Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response());
     }
     Ok(Json(page).into_response())
+}
+
+/// One page of a Stremio addon shelf. Viewers without external sources get an
+/// empty page before the addon or the page cache is touched.
+async fn addon_feed_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+) -> Result<Response, ApiError> {
+    let profile = state.content_profile().await?;
+    let page = if crate::parental::external_sources_allowed(&profile) {
+        let mut page = crate::series::fetch_addon_catalog_feed_page(state, feed, page)
+            .await
+            .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "unknown addon catalog feed"))?;
+        state.filter_cards(&profile, vec![&mut page.items]).await?;
+        crate::series::stamp_title_watched(state, &mut page.items);
+        page
+    } else {
+        let (title, section) = crate::series::feed_meta(feed);
+        velvet_proto::FeedPageResponse {
+            feed: feed.into(),
+            title,
+            section,
+            page: page.max(1),
+            has_more: false,
+            items: Vec::new(),
+        }
+    };
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response())
 }
 
 #[derive(Debug, Deserialize)]

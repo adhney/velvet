@@ -44,6 +44,7 @@ use std::time::Duration;
 
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use url::{Host, Url};
 use velvet_proto::net::{is_local_hostname, is_public_ip};
 use velvet_proto::{AddonInfo, AddonPlayResult, MediaKind, ProviderStatus};
@@ -319,6 +320,12 @@ impl AddonUrl {
         self.base.as_str()
     }
 
+    /// Opaque tag that changes with the URL, for keys that may be stored.
+    pub(crate) fn fingerprint(&self) -> String {
+        let digest = Sha256::digest(self.secret_str().as_bytes());
+        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// The normalized base path (secret part of the URL), without the
     /// trailing slash.
     pub(crate) fn secret_path(&self) -> &str {
@@ -348,7 +355,7 @@ impl AddonUrl {
         }
     }
 
-    pub(crate) fn join(&self, segments: &[&str]) -> Url {
+    fn join(&self, segments: &[&str]) -> Url {
         let mut url = self.base.clone();
         if let Ok(mut path) = url.path_segments_mut() {
             path.pop_if_empty().extend(segments);

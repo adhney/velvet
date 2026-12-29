@@ -60,8 +60,8 @@ pub use adapter_secrets::{
 };
 pub use addon_caps::MAX_ADDON_CATALOG_SELECTION;
 pub use addon_catalogs::{
-    ADDON_CATALOG_FEED_PREFIX, CatalogPage, KITSU_ONLY_PREFIX, is_addon_catalog_feed,
-    parse_addon_catalog_feed, section_for_catalog_type, valid_catalog_key,
+    ADDON_CATALOG_FEED_PREFIX, AddonCatalogFeed, CatalogPage, KITSU_ONLY_PREFIX,
+    is_addon_catalog_feed, parse_addon_catalog_feed, section_for_catalog_type, valid_catalog_key,
 };
 pub use addon_subtitles::{
     AddonSubtitle, AddonSubtitleSource, FetchedSubtitle, Validation, normalize_subtitle_lang,
@@ -2864,6 +2864,11 @@ impl PluginHost {
         self.inner.routes().addon_listing.to_vec()
     }
 
+    /// True when at least one custom Stremio addon is active.
+    pub fn has_addons(&self) -> bool {
+        !self.inner.routes().addons.is_empty()
+    }
+
     /// Discovery shelves for configured Stremio catalog addons (group `list`).
     ///
     /// Uses cached manifest caps only. An addon whose caps are not cached is
@@ -2898,33 +2903,27 @@ impl PluginHost {
         categories
     }
 
-    /// Label and Velvet section for an addon-catalog feed id, when it maps to
-    /// a currently configured addon catalog.
-    pub async fn addon_catalog_feed_meta(&self, feed: &str) -> Option<(String, String)> {
+    /// The shelf behind an addon-catalog feed id, when it maps to a currently
+    /// configured addon catalog.
+    pub async fn addon_catalog_feed(&self, feed: &str) -> Option<AddonCatalogFeed> {
         let (resolved, caps) = self.resolve_addon_catalog(feed).await?;
-        addon_catalogs::discovery_categories_for(&resolved.addon, &caps)
+        let shelf = addon_catalogs::discovery_categories_for(&resolved.addon, &caps)
             .into_iter()
-            .find(|c| c.id == feed)
-            .map(|c| (c.label, c.section))
+            .find(|c| c.id == feed)?;
+        Some(AddonCatalogFeed {
+            title: shelf.label,
+            section: shelf.section,
+            source: resolved.addon.url.fingerprint(),
+        })
     }
 
     /// Fetch one page of a Stremio addon catalog feed.
     ///
-    /// Returns `Ok(None)` when `feed` is not an addon-catalog id. An unknown
-    /// or no-longer-configured feed is `Err` so the HTTP layer can 400 it
-    /// like an unknown studio shelf. Upstream failures degrade to an empty
-    /// page so one flaky catalog never blanks discovery.
-    pub async fn fetch_addon_catalog_feed(
-        &self,
-        feed: &str,
-        page: u32,
-    ) -> Result<Option<addon_catalogs::CatalogPage>> {
-        if !addon_catalogs::is_addon_catalog_feed(feed) {
-            return Ok(None);
-        }
-        let Some((resolved, _)) = self.resolve_addon_catalog(feed).await else {
-            bail!("unknown addon catalog feed");
-        };
+    /// Returns `None` when `feed` does not map to a currently configured addon
+    /// catalog. Upstream failures degrade to an empty page so one flaky
+    /// catalog never blanks discovery.
+    pub async fn fetch_addon_catalog_feed(&self, feed: &str, page: u32) -> Option<CatalogPage> {
+        let (resolved, _) = self.resolve_addon_catalog(feed).await?;
         let transport = self.inner.addon_transports.for_scope(resolved.addon.scope);
         match addon_catalogs::fetch_catalog_page(
             transport.as_ref(),
@@ -2934,7 +2933,7 @@ impl PluginHost {
         )
         .await
         {
-            Ok(page) => Ok(Some(page)),
+            Ok(page) => Some(page),
             Err(err) => {
                 tracing::debug!(
                     addon = %resolved.addon.id,
@@ -2942,7 +2941,7 @@ impl PluginHost {
                     error = %err,
                     "addon catalog fetch failed"
                 );
-                Ok(Some(addon_catalogs::CatalogPage::default()))
+                Some(CatalogPage::default())
             }
         }
     }

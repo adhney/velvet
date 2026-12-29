@@ -407,20 +407,42 @@ async fn cached_feed_page(
     }
 }
 
-/// Paginated Stremio addon catalog feed. Unknown feeds error; upstream
-/// failures degrade to an empty page so built-in shelves stay healthy.
-/// Pages are cached like other feeds, so repeat visits skip the addon and a
-/// warm page survives a brief upstream failure.
-async fn fetch_addon_catalog_feed_page(
+/// Stremio addon shelves `profile` may see. A viewer without external sources
+/// gets none, and no addon is asked for its manifest on their behalf.
+pub(crate) async fn addon_shelves(
+    state: &BrainState,
+    profile: &velvet_proto::profiles::Profile,
+) -> Vec<DiscoveryCategory> {
+    if !crate::parental::external_sources_allowed(profile) {
+        return Vec::new();
+    }
+    state.plugins.addon_catalog_categories().await
+}
+
+/// `brain_kv` key prefix of every cached catalog page of one addon.
+pub(crate) fn addon_feed_page_prefix(addon_id: &str) -> String {
+    format!(
+        "{FEED_PAGE_CACHE_VERSION}:{}{addon_id}:",
+        velvet_plugins::ADDON_CATALOG_FEED_PREFIX
+    )
+}
+
+/// Paginated Stremio addon catalog feed; `None` when no configured addon
+/// serves it. Upstream failures degrade to an empty page so built-in shelves
+/// stay healthy. Pages are cached like other feeds, so repeat visits skip the
+/// addon and a warm page survives a brief upstream failure.
+pub(crate) async fn fetch_addon_catalog_feed_page(
     state: &Arc<BrainState>,
     feed: &str,
     page: u32,
-) -> Result<FeedPageResponse> {
-    let (title, section) = match state.plugins.addon_catalog_feed_meta(feed).await {
-        Some(meta) => meta,
-        None => bail!("unknown addon catalog feed"),
+) -> Result<Option<FeedPageResponse>> {
+    let page = page.max(1);
+    let Some(shelf) = state.plugins.addon_catalog_feed(feed).await else {
+        return Ok(None);
     };
-    let cache_key = format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{page}");
+    // The source tag keeps a page fetched from the addon's previous URL, even
+    // one still in flight during the change, from being served for the new one.
+    let cache_key = format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{}:{page}", shelf.source);
     let cached = cached_feed_page(state, &cache_key).await;
     let fresh = cached.as_ref().is_some_and(|(_, updated_at)| {
         velvet_db::is_fresh(*updated_at, chrono::Utc::now(), feed_page_ttl_secs(feed))
@@ -428,9 +450,8 @@ async fn fetch_addon_catalog_feed_page(
     let page_data = if let (true, Some((page_data, _))) = (fresh, cached.as_ref()) {
         page_data.clone()
     } else {
-        let fetched = match state.plugins.fetch_addon_catalog_feed(feed, page).await? {
-            Some(page) => page,
-            None => bail!("unknown addon catalog feed"),
+        let Some(fetched) = state.plugins.fetch_addon_catalog_feed(feed, page).await else {
+            return Ok(None);
         };
         if fetched.items.is_empty()
             && let Some((page_data, _)) = cached.as_ref()
@@ -458,14 +479,14 @@ async fn fetch_addon_catalog_feed_page(
     if let Err(err) = state.db.attach_latest_progress(&mut items).await {
         tracing::debug!(feed, error = %err, "batched feed progress failed");
     }
-    Ok(FeedPageResponse {
+    Ok(Some(FeedPageResponse {
         feed: feed.into(),
-        title,
-        section,
+        title: shelf.title,
+        section: shelf.section,
         page,
         has_more: page_data.has_more,
         items,
-    })
+    }))
 }
 
 pub async fn fetch_feed_page(
@@ -479,9 +500,6 @@ pub async fn fetch_feed_page(
     }
     if crate::tonight::is_tonight_feed(feed) {
         return crate::tonight::fetch_tonight_feed(state, feed, page).await;
-    }
-    if velvet_plugins::is_addon_catalog_feed(feed) {
-        return fetch_addon_catalog_feed_page(state, feed, page).await;
     }
     if is_unknown_shelf_feed(feed) {
         bail!("unknown studio or network shelf");
@@ -517,20 +535,7 @@ pub async fn fetch_feed_page(
     let cache_key = format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{page}");
     // Deserialized pages are memoized in memory; `brain_kv` is the durable
     // copy (first read after a restart).
-    let cached =
-        match state.cached_feed_page(&cache_key) {
-            Some(hit) => Some(hit),
-            None => match state.db.kv_get_with_updated_at(&cache_key).await {
-                Ok(Some((raw, updated_at))) => serde_json::from_str::<CachedFeedPage>(&raw)
-                    .ok()
-                    .map(|page_data| {
-                        let page_data = Arc::new(page_data);
-                        state.remember_feed_page(&cache_key, page_data.clone(), updated_at);
-                        (page_data, updated_at)
-                    }),
-                _ => None,
-            },
-        };
+    let cached = cached_feed_page(state, &cache_key).await;
     let (has_more, mut items) = match cached {
         Some((page_data, updated_at)) => {
             let mut needs_refresh =

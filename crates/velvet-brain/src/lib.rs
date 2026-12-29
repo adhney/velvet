@@ -1269,6 +1269,28 @@ impl BrainState {
         }
     }
 
+    /// Drop the cached catalog pages of addons that were removed or changed.
+    fn forget_addon_feed_pages(&self, addon_ids: impl Iterator<Item = String>) {
+        let prefixes: Vec<String> = addon_ids
+            .map(|id| series::addon_feed_page_prefix(&id))
+            .collect();
+        self.feed_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| !prefixes.iter().any(|prefix| key.starts_with(prefix)));
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let db = self.db.clone();
+        handle.spawn(async move {
+            for prefix in prefixes {
+                if let Err(err) = db.kv_delete_prefix(&prefix).await {
+                    tracing::debug!(error = %err, "failed to clear cached addon catalog pages");
+                }
+            }
+        });
+    }
+
     /// One-time resumable background self-heal for legacy catalog rows whose
     /// local `/api/v1/artwork/...` files were evicted before durable source
     /// mappings (`artwork:src:*`) existed. Prioritizes Continue Watching /
@@ -2010,8 +2032,15 @@ impl BrainState {
         // title still list them, for two minutes: a search would hand out
         // candidates that can only answer "expired". They are dropped, and
         // a search that is gathering right now gathers again.
-        if self.plugins.addon_incarnations() != addons_before {
+        let addons_after = self.plugins.addon_incarnations();
+        if addons_after != addons_before {
             self.prefetch.clear_resolve_cache();
+            self.forget_addon_feed_pages(
+                addons_before
+                    .into_iter()
+                    .filter(|addon| !addons_after.contains(addon))
+                    .map(|(id, _)| id),
+            );
         }
         let invalidated = self.adapters.replace_configs(&secrets.adapters);
         if !invalidated.is_empty()
