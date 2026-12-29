@@ -489,26 +489,26 @@ def check_web_font_budgets() -> None:
         "noto-sans-medium.woff2": 32 * 1024,
         "noto-sans-bold.woff2": 32 * 1024,
     }
-    # Masters of getvelvet.tv's fonts (site/scripts/sync-assets.sh). The remote never loads them.
+    # getvelvet.tv's variable fonts. They live in site/ so the Brain, which embeds web-remote/, never carries them.
     site_masters = {
         "fraunces-variable.woff2": 48 * 1024,
         "plus-jakarta-sans-variable.woff2": 40 * 1024,
         "jetbrains-mono-variable.woff2": 40 * 1024,
     }
-    budgets = loaded | site_masters
-    shipped = {p.name: p.stat().st_size for p in (ROOT / "web-remote/fonts").glob("*.woff2")}
-    if shipped.keys() != budgets.keys():
-        raise AssertionError(
-            f"web-remote/fonts/*.woff2 must each have a budget: unbudgeted {sorted(shipped.keys() - budgets.keys())}, "
-            f"missing {sorted(budgets.keys() - shipped.keys())}"
-        )
-    for name, size in shipped.items():
-        if size >= budgets[name]:
-            raise AssertionError(f"web-remote/fonts/{name} is {size} bytes (budget < {budgets[name]} bytes)")
+    for fonts, budgets in (("web-remote/fonts", loaded), ("site/public/assets/fonts", site_masters)):
+        shipped = {p.name: p.stat().st_size for p in (ROOT / fonts).glob("*.woff2")}
+        if shipped.keys() != budgets.keys():
+            raise AssertionError(
+                f"{fonts}/*.woff2 must each have a budget: unbudgeted {sorted(shipped.keys() - budgets.keys())}, "
+                f"missing {sorted(budgets.keys() - shipped.keys())}"
+            )
+        for name, size in shipped.items():
+            if size >= budgets[name]:
+                raise AssertionError(f"{fonts}/{name} is {size} bytes (budget < {budgets[name]} bytes)")
     faces = set(re.findall(r'url\("fonts/([^"]+)"\)', (ROOT / "web-remote/styles.css").read_text(encoding="utf-8")))
     if faces != loaded.keys():
         raise AssertionError(f"web-remote/styles.css loads {sorted(faces)}, expected {sorted(loaded)}")
-    print(f"  [ok] All {len(shipped)} web remote fonts are within budget, and styles.css loads only the {len(loaded)} static cuts")
+    print(f"  [ok] {len(loaded)} web remote and {len(site_masters)} site fonts are within budget, and styles.css loads only the static cuts")
 
 
 def check_goose_freshness() -> None:

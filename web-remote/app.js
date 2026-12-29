@@ -632,16 +632,18 @@
       else resumeToastTimer();
     });
     let drag = null;
+    // A toast is swiped back the way it came: up from the top edge, down from the bottom one.
+    const exitDirection = () => (parseFloat(getComputedStyle(node).getPropertyValue("--toast-exit")) < 0 ? -1 : 1);
     node.addEventListener("pointerdown", (e) => {
       if (!e.isPrimary || e.button !== 0 || e.target?.closest?.("button")) return;
       pauseToastTimer();
-      drag = { id: e.pointerId, y0: e.clientY, t0: e.timeStamp, dy: 0 };
+      drag = { id: e.pointerId, y0: e.clientY, t0: e.timeStamp, dir: exitDirection(), dy: 0 };
       node.setPointerCapture?.(e.pointerId);
     });
     node.addEventListener("pointermove", (e) => {
       if (!drag || e.pointerId !== drag.id) return;
-      const raw = e.clientY - drag.y0;
-      drag.dy = raw <= 0 ? raw : 8 * (1 - Math.exp(-raw / 40));
+      const out = (e.clientY - drag.y0) * drag.dir;
+      drag.dy = drag.dir * (out >= 0 ? out : -8 * (1 - Math.exp(out / 40)));
       node.style.transform = `translateY(${drag.dy}px)`;
     });
     const finish = (e, cancelled) => {
@@ -649,12 +651,13 @@
       const g = drag;
       drag = null;
       if (node.hasPointerCapture?.(e.pointerId)) node.releasePointerCapture(e.pointerId);
-      const speed = -g.dy / Math.max(1, e.timeStamp - g.t0);
-      if (!cancelled && (g.dy < -20 || speed > 0.11)) {
+      const out = g.dy * g.dir;
+      const speed = out / Math.max(1, e.timeStamp - g.t0);
+      if (!cancelled && (out > 20 || speed > 0.11)) {
         const swipeGen = toastGen;
         if (!reducedMotion() && typeof node.animate === "function") {
           const anim = node.animate(
-            [{ transform: `translateY(${g.dy}px)`, opacity: 1 }, { transform: `translateY(${g.dy - 24}px)`, opacity: 0 }],
+            [{ transform: `translateY(${g.dy}px)`, opacity: 1 }, { transform: `translateY(${g.dy + 24 * g.dir}px)`, opacity: 0 }],
             { duration: 160, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
           );
           anim.finished.then(() => {
@@ -15825,6 +15828,7 @@
       node.dataset.subSfx = String(prefs.subtitle_speaker_sfx !== false);
     }
     renderSubtitleOverlay();
+    renderSubsAppearanceControls();
   }
 
   function applyPlaybackPrefs(incoming) {
@@ -20013,7 +20017,6 @@
   function applyQuickSubPref(key, value) {
     watch.prefs = { ...sessionPrefs(), [key]: value };
     applySubtitleAppearanceToStage();
-    renderSubsAppearanceControls();
     if (profiles.id !== "guest" && viewerIdFor(watch.audience) === profiles.id) {
       patchPlaybackPrefs({ [key]: value });
     }
@@ -20024,19 +20027,25 @@
     const mountPills = (id, key, options) => {
       const box = $(id);
       if (!box) return;
-      const current = prefs[key] || options[0][0];
-      box.replaceChildren(...options.map(([val, label]) => {
-        const btn = element("button", "watch-sub-pill", label);
-        btn.type = "button";
-        btn.setAttribute("role", "radio");
-        btn.setAttribute("aria-checked", String(current === val));
-        btn.addEventListener("click", (e) => {
-          e?.stopPropagation?.();
-          haptic();
-          applyQuickSubPref(key, val);
-        });
-        return btn;
-      }));
+      if (box.children.length !== options.length) {
+        box.replaceChildren(...options.map(([val, label]) => {
+          const btn = element("button", "watch-sub-pill", label);
+          btn.type = "button";
+          btn.setAttribute("role", "radio");
+          btn.addEventListener("click", (e) => {
+            e?.stopPropagation?.();
+            haptic();
+            applyQuickSubPref(key, val);
+          });
+          return btn;
+        }));
+      }
+      // Updated in place: rebuilding the row would drop keyboard focus from the pill just chosen.
+      const current = Math.max(0, options.findIndex(([val]) => val === prefs[key]));
+      [...box.children].forEach((btn, index) => {
+        setAttr(btn, "aria-checked", String(index === current));
+        btn.tabIndex = index === current ? 0 : -1;
+      });
     };
     mountPills("watch-sub-size-pills", "subtitle_size", [["small", "Small"], ["default", "Default"], ["large", "Large"]]);
     mountPills("watch-sub-style-pills", "subtitle_style", [["minimal", "Minimal"], ["glass", "Glass"], ["cinema", "Cinema"], ["high_contrast", "High"]]);
@@ -22058,6 +22067,7 @@
   // Arrows move focus through audio and subtitle track lists; Enter/Space commits (WCAG 2.1.1).
   radioKeys($("watch-subs-list"), { select: false });
   radioKeys($("watch-audio-tracks"), { select: false });
+  for (const id of ["watch-sub-size-pills", "watch-sub-style-pills", "watch-sub-pos-pills"]) radioKeys($(id));
   // Keep fullscreen HUD pinned while keyboard focus stays inside the overlay.
   const fsOverlay = $("watch-fs-overlay");
   fsOverlay?.addEventListener("focusin", () => {

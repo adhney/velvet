@@ -264,13 +264,19 @@ From `web-remote/styles.css` (Velvet v3 Nap × Oxblood):
 | Element | Spec |
 | :--- | :--- |
 | Brand wordmark | Inline outlined Notched Swatch + `Fraunces` Soft SemiBold lowercase `velvet` lockup SVG (`22px` tall) |
-| Editorial titles & sheets | `Fraunces` (`SOFT 100`, `opsz 72`, `400–700`, variable WOFF2 preloaded) for Now Playing, idle, detail, rail, and sheet titles |
-| Body & controls | `Plus Jakarta Sans` (`400–700`, variable WOFF2 preloaded). `Noto Sans` stays as glyph fallback |
+| Editorial titles & sheets | `Fraunces` Soft SemiBold (`600` only; static WOFF2 cut at `SOFT 100`, `opsz 72`, preloaded) for Now Playing, idle, detail, rail, and sheet titles |
+| Body & controls | `Plus Jakarta Sans` (static WOFF2 cuts at `400`, `600` and `700`; `400` and `600` preloaded). `Noto Sans` (`400`, `500`, `700`) is the glyph fallback and the Watch Here caption face |
 | Pair code | `JetBrains Mono` `36px`, `+0.08em`, tabular numerals |
 | OK key label | `Plus Jakarta Sans 600` `14.5px`, `+0.14em` |
 | Panel labels | `Plus Jakarta Sans 600` `13px`, active dye muted ink (`--accent-text`) |
-| Badges, timecode, pair input, sleep pills | `JetBrains Mono` (`400–600`, preloaded, `11–18px`). The pair input uses `+0.14em` |
+| Badges, timecode, pair input, sleep pills | `JetBrains Mono` Medium (`500` only, static WOFF2 cut, preloaded, `11–18px`). The pair input uses `+0.14em` |
 | Search input | `17px` (≥16px, so iOS doesn't zoom on focus) |
+
+Each static cut is a subset of the full TTF master in `client-tv/engine/assets/` or
+`client-tv/android/app/src/main/assets/fonts/`. The Plus Jakarta Sans and JetBrains Mono cuts must keep
+`−` (U+2212), `↑` and `↓`, which the skip and timing controls use. `scripts/check-contracts.py` holds the
+byte budgets. The variable fonts belong to `getvelvet.tv` alone (`site/public/assets/fonts/`), so the
+Brain never embeds them.
 
 ---
 

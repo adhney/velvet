@@ -687,9 +687,6 @@ button {
 }
 .chip-button:active { transform: scale(var(--press-md)); background: var(--plate); color: var(--text); }
 .chip-button .icon { width: 17px; height: 17px; }
-@media (max-width: 340px) {
-  .transport .chip-label { display: none; }
-}
 .chip-value {
   max-width: 100%;
   overflow: hidden;
@@ -701,6 +698,10 @@ button {
   color: var(--text);
 }
 .chip-value[hidden] { display: none; }
+/* No room for both: "Audio" says what the key does, a clipped "Englis…" doesn't. */
+@media (max-width: 340px) {
+  .transport .chip-value { display: none; }
+}
 .round-button:active,
 .round-button.held {
   transform: scale(var(--press-sm));
@@ -1188,7 +1189,9 @@ button {
 }
 
 /* ---------- Toast ---------- */
+/* --toast-exit: the way it leaves, and arrives from. The swipe in app.js reads its sign. */
 .toast {
+  --toast-exit: 8px;
   position: fixed;
   inset: auto auto calc(env(safe-area-inset-bottom, 0px) + var(--modebar) + 12px) 50%;
   translate: -50% 0;
@@ -1202,8 +1205,12 @@ button {
   color: var(--text);
   font-size: 14px;
   text-align: center;
+  /* The 44px action is taller than the pill; the popover default would give it a scrollbar. */
+  overflow: visible;
   pointer-events: none;
   touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
   z-index: 40;
   display: flex;
   align-items: center;
@@ -1216,9 +1223,16 @@ button {
     overlay 180ms allow-discrete,
     display 180ms allow-discrete;
 }
-.toast:popover-open { pointer-events: auto; }
-.toast:not(:popover-open) { display: none; opacity: 0; transform: translateY(8px); transition-duration: 180ms; }
-@starting-style { .toast:popover-open { opacity: 0; transform: translateY(-8px); } }
+/* A plain toast never blocks the keys under it. One with an action can be swiped away or held with the mouse. */
+.toast:popover-open { pointer-events: none; }
+.toast:popover-open:has(.toast-action:not([hidden])) { pointer-events: auto; }
+.toast:not(:popover-open) { display: none; opacity: 0; transform: translateY(var(--toast-exit)); transition-duration: 180ms; }
+@starting-style { .toast:popover-open { opacity: 0; transform: translateY(var(--toast-exit)); } }
+/* Watch Here keeps its captions and transport low on the screen, so its toasts drop in over the header. */
+.app[data-here="true"]:not([data-mode="browse"]) ~ .toast {
+  --toast-exit: -8px;
+  inset: calc(env(safe-area-inset-top, 0px) + 14px) auto auto 50%;
+}
 @supports not selector(:popover-open) {
   .toast { display: flex; }
   .toast[data-empty="true"] { display: none; }
@@ -3661,7 +3675,6 @@ button {
   .icon-button:hover, .chip-button:hover { background: var(--plate); color: var(--text); }
   .sheet-head .icon-button:hover, .title-close:hover { background: var(--control); color: var(--text); }
   .toast-action:hover { background: var(--surface); }
-  .sheet-head .icon-button:hover { background: var(--plate); color: var(--text); }
   .device:hover:not(:disabled), .search-open:hover, .now-next:hover { border-color: var(--control-border); background: var(--plate); }
   .device[aria-checked="true"]:hover:not(:disabled) { border-color: var(--lamp); }
   .round-button:not(.primary):hover, .key:hover { background: var(--plate); color: var(--text); }
@@ -3719,12 +3732,13 @@ button {
   .thumb-zone { gap: 6px; }
   .pad-bar { display: none; }
 }
-/* Upright, with two TVs, Watch Here and Up Next all showing, the cards alone would push the keys under the
-   mode bar. The badges are hidden here, so the Watch Here pill leaves its own row and sits beside Stop as an icon. */
-@media (max-height: 600px) and (orientation: portrait) {
+/* With two TVs, Watch Here and Up Next or Skip Intro all showing, the cards alone would push the keys (upright)
+   or the last row (sideways) under the mode bar. The badges are hidden here, so the Watch Here pill leaves its
+   own row and sits beside Stop as an icon. */
+@media (max-height: 600px) and (orientation: portrait), (max-height: 520px) and (orientation: landscape) {
   .now-live { padding-block: 4px; }
   .now-art { width: 28px; height: 42px; }
-  .now-text { flex-direction: row; align-items: center; }
+  #now-live .now-text { flex-direction: row; align-items: center; }
   .now-title-row { flex: 1; min-width: 0; }
   .now-meta-row { flex: none; margin: 0; }
   .now-next.catch-pill { width: 40px; min-height: 40px; padding: 0; justify-content: center; }
@@ -4365,10 +4379,12 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   --sub-italic-ink: #e5e3de;
   --sub-sfx-ink: #c8c2b8;
   --sub-speaker-ink: #e5d0b4;
-  --sub-size: clamp(12.5px, 4.26cqh, 64px);
+  --sub-size: clamp(12.5px, min(4.26cqh, 4.6cqw), 64px);
   --sub-bottom: 9.26cqh;
   --sub-top: 8.89cqh;
 }
+/* Sized by height as on the TV. The width cap only bites on an upright full screen, where height alone
+   would blow two lines up into four. */
 .watch-stage[data-native-fs="true"] .watch-sub-layer { display: none; }
 .watch-stage[data-sub-color="ivory"] .watch-sub-layer {
   --sub-ink: #ece6dc;
@@ -4384,14 +4400,14 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   --sub-sfx-ink: #d8c68e;
   --sub-speaker-ink: #fff2c2;
 }
-.watch-stage[data-sub-size="small"] .watch-sub-layer { --sub-size: clamp(11px, 3.70cqh, 56px); }
-.watch-stage[data-sub-size="large"] .watch-sub-layer { --sub-size: clamp(14px, 5.00cqh, 76px); }
-.watch-stage[data-sub-style="high_contrast"] .watch-sub-layer { --sub-size: clamp(13.5px, 4.63cqh, 68px); }
-.watch-stage[data-sub-style="high_contrast"][data-sub-size="small"] .watch-sub-layer { --sub-size: clamp(12px, 4.07cqh, 60px); }
-.watch-stage[data-sub-style="high_contrast"][data-sub-size="large"] .watch-sub-layer { --sub-size: clamp(15px, 5.37cqh, 80px); }
+.watch-stage[data-sub-size="small"] .watch-sub-layer { --sub-size: clamp(11px, min(3.70cqh, 4cqw), 56px); }
+.watch-stage[data-sub-size="large"] .watch-sub-layer { --sub-size: clamp(14px, min(5.00cqh, 5.4cqw), 76px); }
+.watch-stage[data-sub-style="high_contrast"] .watch-sub-layer { --sub-size: clamp(13.5px, min(4.63cqh, 5cqw), 68px); }
+.watch-stage[data-sub-style="high_contrast"][data-sub-size="small"] .watch-sub-layer { --sub-size: clamp(12px, min(4.07cqh, 4.4cqw), 60px); }
+.watch-stage[data-sub-style="high_contrast"][data-sub-size="large"] .watch-sub-layer { --sub-size: clamp(15px, min(5.37cqh, 5.8cqw), 80px); }
 .watch-stage[data-sub-position="low"] .watch-sub-layer { --sub-bottom: 6.30cqh; }
 .watch-stage[data-sub-position="raised"] .watch-sub-layer { --sub-bottom: 13.33cqh; }
-.watch-stage[data-fs-hud="true"] .watch-sub-layer { --sub-bottom: 19.63cqh; --sub-top: 18.15cqh; }
+.watch-stage[data-fs-hud="true"] .watch-sub-layer { --sub-bottom: max(19.63cqh, 138px); --sub-top: 18.15cqh; }
 
 .watch-sub-scrim {
   position: absolute;
@@ -4593,6 +4609,7 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
 
 /* Subtitles sheet: inline Appearance & timing controls (mirrors TV Projectionist Rail) */
 .watch-subs-appearance {
+  margin-top: 14px;
   padding-top: 12px;
   border-top: 1px solid var(--divider);
   display: flex;
@@ -5090,8 +5107,13 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
 .player-option:active { transform: scale(0.98); }
 
 @media (orientation: landscape) and (max-height: 520px) {
+  .app[data-here="true"] .top,
   .app[data-here="true"] .now { grid-column: 1 / -1; }
-  .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage { max-height: 62dvh; aspect-ratio: auto; height: 62dvh; }
+  /* As tall as fits between the header and the title, which stays whole above the mode bar. */
+  .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage {
+    height: calc(100dvh - var(--modebar) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 108px);
+    aspect-ratio: auto;
+  }
 }
 
 /* Watch Here on shorter phones: the last controls clear the mode bar with less scrolling. */
@@ -5110,9 +5132,12 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
 /* The shortest phones: the two choices share one row so neither hides behind the mode bar. */
 @media (max-height: 600px) and (max-width: 599px) {
   .watch-ready-actions { flex-direction: row; }
-  .watch-ready-commit { flex: 1 1 auto; width: auto; min-width: 0; padding: 0 12px; }
+  .watch-ready-commit { flex: 1 1 auto; width: auto; min-width: 0; padding: 0 12px; white-space: nowrap; }
   .watch-ready-commit .icon { display: none; }
   .watch-ready-cancel { flex: none; width: auto; min-height: 50px; padding-inline: 14px; }
+}
+@media (max-width: 350px) {
+  .watch-ready-commit-time { display: none; }
 }
 
 @media (orientation: landscape) and (max-height: 520px) {
@@ -5123,6 +5148,10 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     width: min(100%, 640px);
     justify-self: center;
   }
+  /* The TV switcher sits beside the header, so a long explanation still leaves both buttons in view. */
+  .app:has(#watch-ready:not([hidden])) .top { grid-row: 1; }
+  .app:has(#watch-ready:not([hidden])) .devices { grid-column: 2; grid-row: 1; align-self: center; margin: 0; }
+  .app:has(#watch-ready:not([hidden])):has(.devices[hidden]) .top { grid-column: 1 / -1; }
   .watch-ready {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -5389,6 +5418,10 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   html {
     scrollbar-gutter: stable;
   }
+  /* Full screen has no page scrollbar, so its reserved gutter would be a dead strip beside the picture.
+     Two rules: a browser that doesn't know the prefixed selector would drop a shared one. */
+  html:has(:fullscreen) { scrollbar-gutter: auto; }
+  html:has(:-webkit-full-screen) { scrollbar-gutter: auto; }
   /* Browse expands into a calm editorial gallery wall. */
   .app[data-mode="browse"] {
     max-width: 1200px;
@@ -5645,6 +5678,10 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   }
   .toast {
     inset: auto auto calc(env(safe-area-inset-bottom, 0px) + 24px) 50%;
+  }
+  /* Below the mode bar capsule, clear of the transport row. */
+  .app[data-here="true"]:not([data-mode="browse"]) ~ .toast {
+    inset: calc(env(safe-area-inset-top, 0px) + 76px) auto auto 50%;
   }
   /* Reserve the centered capsule lane so .link-state ellipsizes cleanly and never collides with .modebar. */
   .app .link-state {
@@ -6807,6 +6844,14 @@ html {
   font-synthesis-weight: none;
 }
 
+/* These titles clip their overflow at a tight line height: room for the tail of a g or y, with no added spacing. */
+.now-title,
+.watch-ready-title,
+.watch-fs-title {
+  padding-bottom: 0.14em;
+  margin-bottom: -0.14em;
+}
+
 /* Editorial Fraunces tracking matching TV (theme.zig: -0.025em display, -0.02em OSD/section, -0.015em episode) */
 .title-name,
 .connection-head h2 {
@@ -6912,6 +6957,9 @@ html {
   border: 1px solid var(--hairline);
   font-weight: 600;
   justify-content: center;
+}
+@media (max-width: 350px) {
+  .title-actions > button { padding-inline: 6px; gap: 4px; }
 }
 .title-actions > button.title-watch-here {
   grid-column: 1 / -1;
@@ -7059,6 +7107,21 @@ html {
 }
 .watch-stage[data-fs-hud="true"] .watch-skip-pill {
   bottom: clamp(164px, 21vh, 210px);
+}
+/* Captions run nearly the full width on a tall screen, so the chip can't sit beside them. Inline it takes the
+   picture's top corner; in full screen it sits just above the skip keys, clear of the largest caption block. */
+@media (max-width: 599px) and (orientation: portrait) {
+  .watch[data-rotate="0"] .watch-stage .watch-skip-pill { top: 10px; bottom: auto; }
+}
+@media (max-aspect-ratio: 3/2) {
+  .watch .watch-stage:fullscreen .watch-skip-pill { top: auto; bottom: calc(50% + 76px); }
+  .watch .watch-stage:-webkit-full-screen .watch-skip-pill { top: auto; bottom: calc(50% + 76px); }
+}
+/* A sideways phone has barely room for two caption lines between the transport and the scrubber. */
+@media (orientation: landscape) and (max-height: 520px) {
+  .watch-fs-center { translate: 0 -26px; }
+  .watch-stage .watch-skip-pill { bottom: 74px; }
+  .watch-stage[data-fs-hud="true"] .watch-skip-pill { bottom: 184px; }
 }
 .watch-seek-toast {
   border-radius: 8px;

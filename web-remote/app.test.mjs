@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { brotliDecompressSync } from "node:zlib";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
@@ -11715,9 +11716,9 @@ test("TV-matched subtitle overlay: stage-scaled sizing, safe-area positioning, c
   const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
   const js = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
   assert.match(css, /\.watch-sub-layer \{[^}]*container-type: size;/s, "subtitle overlay must scale with stage height via cqh");
-  assert.match(css, /--sub-size: clamp\(12\.5px, 4\.26cqh, 64px\);/, "default subtitle size must match TV 46/1080 ratio");
+  assert.match(css, /--sub-size: clamp\(12\.5px, min\(4\.26cqh, 4\.6cqw\), 64px\);/, "default subtitle size must match TV 46/1080 ratio, capped by width on an upright full screen");
   assert.match(css, /max-width: min\(109\.26cqh, 100%\);/, "subtitle max-width must match TV 1180/1080 ratio");
-  assert.match(css, /\.watch-stage\[data-fs-hud="true"\] \.watch-sub-layer \{ --sub-bottom: 19\.63cqh;/, "subtitles must lift to TV OSD_OPEN safe rect when fullscreen HUD is open");
+  assert.match(css, /\.watch-stage\[data-fs-hud="true"\] \.watch-sub-layer \{ --sub-bottom: max\(19\.63cqh, 138px\);/, "subtitles must lift to TV OSD_OPEN safe rect, and clear a phone's scrubber, when fullscreen HUD is open");
   assert.match(css, /\.watch-stage:not\(\[data-native-fs="true"\]\) \.watch-video::cue \{[^}]*opacity: 0 !important;/s, "native ::cue must be hidden when Velvet overlay is active");
   assert.match(html, /id="watch-sub-size-pills"/, "subtitle sheet must mirror TV caption size controls");
   assert.match(html, /id="watch-sub-offset-minus"/, "subtitle sheet must offer timing offset controls");
@@ -11737,6 +11738,107 @@ test("subtitle overlay DOM elements and Skip Intro / Retry controls are wired in
   assert.ok(remote.elementById("watch-retry-btn"), "watch-retry-btn exists in DOM");
   assert.ok(remote.elementById("watch-sub-size-pills"), "watch-sub-size-pills exists in DOM");
   assert.ok(remote.elementById("watch-sub-offset-val"), "watch-sub-offset-val exists in DOM");
+});
+
+test("subtitle appearance pills keep their buttons and focus when one is chosen, and arrow keys move the choice", async () => {
+  const { remote } = await catchPicker(pickerRoutes());
+  try {
+    const box = remote.elementById("watch-sub-size-pills");
+    box.querySelectorAll = () => box.children;
+    remote.elementById("watch-subs").dispatch("click");
+    await settle();
+    const pills = [...box.children];
+    const state = () => box.children.map((pill) => `${pill.textContent}:${pill.getAttribute("aria-checked")}:${pill.tabIndex}`);
+    assert.deepEqual(state(), ["Small:false:-1", "Default:true:0", "Large:false:-1"]);
+
+    pills[2].focus();
+    pills[2].dispatch("click", { stopPropagation() {} });
+    assert.deepEqual(state(), ["Small:false:-1", "Default:false:-1", "Large:true:0"], "the pills show the choice at once");
+    assert.ok(box.children.every((pill, i) => pill === pills[i]), "the row is updated in place");
+    assert.equal(remote.focused(), pills[2], "focus stays on the chosen pill");
+
+    pills[2].click = () => pills[2].dispatch("click", { stopPropagation() {} });
+    pills[1].click = () => pills[1].dispatch("click", { stopPropagation() {} });
+    let prevented = false;
+    box.dispatch("keydown", { key: "ArrowLeft", preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(remote.focused(), pills[1]);
+    assert.deepEqual(state(), ["Small:false:-1", "Default:true:0", "Large:false:-1"]);
+  } finally {
+    remote.elementById("watch-stop").dispatch("click");
+    await settle();
+  }
+});
+
+test("toasts: plain ones let taps through, Watch Here ones sit at the top, and each leaves the way it came", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(css, /\.toast:popover-open \{ pointer-events: none; \}/);
+  assert.match(css, /\.toast:popover-open:has\(\.toast-action:not\(\[hidden\]\)\) \{ pointer-events: auto; \}/);
+  assert.match(css, /@starting-style \{ \.toast:popover-open \{ opacity: 0; transform: translateY\(var\(--toast-exit\)\); \} \}/);
+  assert.match(css, /~ \.toast \{\s*--toast-exit: -8px;\s*inset: calc\(env\(safe-area-inset-top, 0px\) \+ 14px\) auto auto 50%;/);
+  assert.match(css, /~ \.toast \{\s*inset: calc\(env\(safe-area-inset-top, 0px\) \+ 76px\) auto auto 50%;/, "desktop: below the mode bar capsule");
+
+  for (const [exit, away] of [["8px", 1], ["-8px", -1]]) {
+    const { elementById } = loadRemoteHelpers({ globals: { getComputedStyle: () => ({ getPropertyValue: () => exit }) } });
+    const node = elementById("toast");
+    const swipe = (dy) => {
+      node.dataset.empty = "false";
+      const at = (y, timeStamp) => ({ pointerId: 1, isPrimary: true, button: 0, clientY: y, timeStamp, target: node });
+      node.dispatch("pointerdown", at(300, 0));
+      node.dispatch("pointermove", at(300 + dy, 400));
+      node.dispatch("pointerup", at(300 + dy, 400));
+      return node.dataset.empty;
+    };
+    assert.equal(swipe(-40 * away), "false", `${exit}: a swipe back into the screen keeps it`);
+    assert.equal(swipe(40 * away), "true", `${exit}: a swipe out dismisses it`);
+  }
+});
+
+/** The code points a WOFF2 font maps, from its Windows BMP (format 4) cmap. */
+function woff2CodePoints(file) {
+  const font = fs.readFileSync(file);
+  let at = 48;
+  const base128 = () => {
+    let value = 0;
+    for (;;) {
+      const byte = font[at++];
+      value = value * 128 + (byte & 0x7f);
+      if (!(byte & 0x80)) return value;
+    }
+  };
+  let offset = 0;
+  let cmapAt = -1;
+  for (let i = 0; i < font.readUInt16BE(12); i++) {
+    const flags = font[at++];
+    const tag = flags & 0x3f;
+    if (tag === 63) at += 4;
+    const length = base128();
+    // glyf (10) and loca (11) are transformed at version 0, every other table at any version but 0.
+    const transformed = (tag === 10 || tag === 11) === (flags >> 6 === 0);
+    const stored = transformed ? base128() : length;
+    if (tag === 0) cmapAt = offset;
+    offset += stored;
+  }
+  const cmap = brotliDecompressSync(font.subarray(at, at + font.readUInt32BE(20))).subarray(cmapAt);
+  const points = new Set();
+  for (let i = 0; i < cmap.readUInt16BE(2); i++) {
+    const table = cmap.subarray(cmap.readUInt32BE(8 + i * 8));
+    if (table.readUInt16BE(0) !== 4) continue;
+    const size = table.readUInt16BE(6);
+    for (let seg = 0; seg < size; seg += 2) {
+      const end = table.readUInt16BE(14 + seg);
+      for (let code = table.readUInt16BE(16 + size + seg); code <= end && code < 0xffff; code++) points.add(code);
+    }
+  }
+  return points;
+}
+
+test("the static Plus Jakarta Sans and JetBrains Mono cuts carry the minus sign and arrows the controls use", () => {
+  for (const cut of ["plus-jakarta-sans-regular", "plus-jakarta-sans-semibold", "plus-jakarta-sans-bold", "jetbrains-mono-medium"]) {
+    const points = woff2CodePoints(path.join(HERE, `fonts/${cut}.woff2`));
+    for (const char of "A0−↑↓") assert.ok(points.has(char.codePointAt(0)), `${cut} has no ${char}`);
+    assert.equal(points.has(0x4e00), false, `${cut}: the reader tells missing characters apart`);
+  }
 });
 
 test("TV typography and placement parity: static TV font cuts, zero faux-bold weights, and Cinema OSD order", () => {
