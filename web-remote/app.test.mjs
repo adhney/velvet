@@ -4349,6 +4349,33 @@ test("without a length from the TV the progress bar claims no position, and reco
   assert.equal(node("scrub").getAttribute("aria-valuetext"), "10:12 of 24:30");
 });
 
+test("a title opens without scrolling the page: only the season row moves, and a tight Play label keeps the episode", async () => {
+  const { connect, node, remote } = profileFixture({
+    "GET /api/v1/series/1399": () => [200, { ...GOT_DETAIL, seasons: [...GOT_DETAIL.seasons, { season_number: 2, episode_count: 3 }] }],
+    "GET /api/v1/series/1399/season/2": () => [200, { episodes: [{ season: 2, episode: 1, title: "New season" }] }],
+  });
+  await connect();
+  const label = node("title-play-label");
+  label.clientWidth = 120;
+  Object.defineProperty(label, "scrollWidth", { configurable: true, get: () => label.textContent.length * 8 });
+  remote.api.openTitle(remote.api.titleFromItem(GOT));
+  await settle();
+  const row = node("season-pills");
+  row.scrollLeft = 0;
+  row.getBoundingClientRect = () => ({ left: 0, right: 200 });
+  let pageScrolls = 0;
+  row.children.forEach((pill, i) => {
+    pill.scrollIntoView = () => { pageScrolls += 1; };
+    pill.getBoundingClientRect = () => ({ left: i * 180, right: i * 180 + 90 });
+  });
+  row.children[1].dispatch("click");
+  await settle();
+  assert.equal(row.scrollLeft, 70);
+  assert.equal(pageScrolls, 0);
+  assert.match(label.textContent, /^Resume on TV · S1 E2$/);
+  assert.match(node("title-play").getAttribute("aria-label"), /^Resume on Living Room · S01 · E02/);
+});
+
 test("Newly Ready starts the followed season on the same first unwatched episode as the TV", async () => {
   for (const [homeSeason, expected] of [[2, 2], [1, 1]]) {
     const card = { ...GOT, saved: true, up_next: { season: homeSeason, episode: 2 } };

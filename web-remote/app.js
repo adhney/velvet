@@ -3794,8 +3794,23 @@
   function writeTvLabel(node) {
     const text = `${node.dataset.tvLead || ""}${playLabel(node.dataset.tvPrefix || "Play")}${node.dataset.tvSuffix || ""}`;
     if (node.dataset.tvAria === "true") node.setAttribute("aria-label", text);
-    else setText(node, text);
+    else {
+      setText(node, text);
+      // Too tight for the TV's name: shorten it, so the episode number is never the part that is cut.
+      if (node.dataset.tvFit === "true" && node.scrollWidth > node.clientWidth) setText(node, shortTvLabel(node));
+    }
   }
+
+  /** "Play on Living Room Fire TV · S01 · E04" becomes "Play on TV · S1 E4". */
+  function shortTvLabel(node) {
+    const suffix = (node.dataset.tvSuffix || "").replace(/S0*(\d+) · E0*(\d+)/, "S$1 E$2");
+    return `${node.dataset.tvPrefix || "Play"}${tvName() ? " on TV" : ""}${suffix}`;
+  }
+
+  window.addEventListener("resize", () => {
+    const label = $("title-play-label");
+    if (label.dataset.tvPrefix !== undefined && !label.closest?.("[data-sent]")) writeTvLabel(label);
+  });
 
   let labelledTvId = null;
   let tvLabelChangedAt = -Infinity;
@@ -4547,6 +4562,7 @@
 
   function setPlayCta(target, { prefix = "Play", suffix = "" } = {}) {
     detail.primaryTarget = target;
+    $("title-play-label").dataset.tvFit = "true";
     tvLabel($("title-play-label"), { prefix, suffix });
     tvLabel($("title-play"), { prefix, suffix: `${suffix}: ${detail.title?.title || ""}`, aria: true });
     updatePrintsTarget();
@@ -5666,8 +5682,17 @@
       const checked = pill.dataset.key === detail.seasonKey;
       pill.setAttribute("aria-checked", String(checked));
       pill.tabIndex = checked ? 0 : -1;
-      if (checked && typeof pill.scrollIntoView === "function") pill.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (checked) revealInRow($("season-pills"), pill);
     }
+  }
+
+  /** Scroll only the row sideways. scrollIntoView also moves the page, which opened titles part-way down. */
+  function revealInRow(row, item) {
+    if (typeof row?.getBoundingClientRect !== "function" || typeof item?.getBoundingClientRect !== "function") return;
+    const box = row.getBoundingClientRect();
+    const at = item.getBoundingClientRect();
+    if (at.left < box.left) row.scrollLeft -= box.left - at.left;
+    else if (at.right > box.right) row.scrollLeft += at.right - box.right;
   }
 
   async function selectSeason(key, { preloaded = null, preloadedUnits = null } = {}) {
