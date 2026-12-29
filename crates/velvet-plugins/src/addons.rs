@@ -4420,6 +4420,26 @@ mod tests {
         assert!(caps.offers_catalog);
         assert_eq!(caps.catalogs.len(), 2);
         assert!(caps.catalogs.iter().all(|c| c.supports_skip));
+        let needs_input = decode(
+            r#"{"name":"Cinemeta","resources":["catalog"],"catalogs":[
+                {"type":"movie","id":"search","name":"Search","extra":[{"name":"search","isRequired":true}]},
+                {"type":"movie","id":"year","name":"New","extraSupported":["genre","skip"],"extraRequired":["genre"]},
+                {"type":"movie","id":"pages","name":"Pages","extra":[{"name":"skip","isRequired":true},{"name":"genre","isRequired":false}]},
+                {"type":"movie","id":"plain","name":"Plain","extra":[{"name":"search"}],"extraRequired":[]}
+            ]}"#,
+        );
+        let kept: Vec<_> = needs_input
+            .caps()
+            .unwrap()
+            .catalogs
+            .into_iter()
+            .map(|c| (c.id, c.supports_skip))
+            .collect();
+        assert_eq!(
+            kept,
+            [("pages".into(), true), ("plain".into(), false)],
+            "a catalog that requires anything but `skip` can't be a shelf"
+        );
         let lists = decode(
             r#"{"name":"MDBList","resources":["catalog"],"catalogs":[
                 {"type":"movie","id":"mdblist:12345","name":"My List"},

@@ -545,16 +545,22 @@ impl<'de> Deserialize<'de> for MaybeCatalog {
                 let mut id = None;
                 let mut name = None;
                 let mut supports_skip = false;
+                let mut needs_input = false;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "type" => type_ = map.next_value::<LenientStr>()?.0,
                         "id" => id = map.next_value::<LenientStr>()?.0,
                         "name" => name = map.next_value::<LenientStr>()?.0,
                         "extra" => {
-                            supports_skip |= map.next_value::<WireExtraList>()?.0;
+                            let extras = map.next_value::<WireExtraList>()?.0;
+                            supports_skip |= extras.skip;
+                            needs_input |= extras.needs_input;
                         }
                         "extraSupported" => {
-                            supports_skip |= map.next_value::<WireExtraSupported>()?.0;
+                            supports_skip |= map.next_value::<WireExtraNames>()?.0.skip;
+                        }
+                        "extraRequired" => {
+                            needs_input |= map.next_value::<WireExtraNames>()?.0.needs_input;
                         }
                         _ => {
                             map.next_value::<IgnoredAny>()?;
@@ -564,7 +570,8 @@ impl<'de> Deserialize<'de> for MaybeCatalog {
                 let (Some(type_), Some(id)) = (type_, id) else {
                     return Ok(None);
                 };
-                if !valid_catalog_token(&type_) || !valid_catalog_id(&id) {
+                // A catalog that needs input, such as a search text, can't fill a shelf.
+                if needs_input || !valid_catalog_token(&type_) || !valid_catalog_id(&id) {
                     return Ok(None);
                 }
                 let name = name
@@ -583,91 +590,159 @@ impl<'de> Deserialize<'de> for MaybeCatalog {
     }
 }
 
-/// `extra: [{name:"skip",...}, ...]` → whether `skip` is listed.
-struct WireExtraList(bool);
+/// The request parameters a catalog declares, as far as shelves care.
+#[derive(Default)]
+struct WireExtras {
+    /// `skip` is supported, so the catalog can be paged.
+    skip: bool,
+    /// Something other than `skip` is required, such as a search text.
+    needs_input: bool,
+}
+
+/// `extra: [{name:"skip",isRequired:false}, ...]`.
+struct WireExtraList(WireExtras);
 
 impl<'de> Deserialize<'de> for WireExtraList {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = bool;
-            lenient_visitor!(bool);
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
-                Ok(false)
+            type Value = WireExtras;
+            lenient_visitor!(WireExtras);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(WireExtras::default())
             }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
-                Ok(false)
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(WireExtras::default())
             }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
-                Ok(false)
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(WireExtras::default())
             }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
-                Ok(false)
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(WireExtras::default())
             }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
-                drain_map(map).map(|_| false)
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map).map(|_| WireExtras::default())
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-                let mut skip = false;
-                while let Some(WireExtraEntry(is_skip)) = seq.next_element()? {
-                    skip |= is_skip;
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = WireExtras::default();
+                while let Some(WireExtraEntry(extra)) = seq.next_element()? {
+                    out.skip |= extra.skip;
+                    out.needs_input |= extra.needs_input;
                 }
-                Ok(skip)
+                Ok(out)
             }
         }
         d.deserialize_any(V).map(WireExtraList)
     }
 }
 
-struct WireExtraEntry(bool);
+struct WireExtraEntry(WireExtras);
 
 impl<'de> Deserialize<'de> for WireExtraEntry {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = bool;
-            lenient_visitor!(bool);
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
-                Ok(false)
+            type Value = WireExtras;
+            lenient_visitor!(WireExtras);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(WireExtras::default())
             }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
-                Ok(false)
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(WireExtras::default())
             }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
-                Ok(false)
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(WireExtras::default())
             }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
-                Ok(v == "skip")
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(WireExtras {
+                    skip: v == "skip",
+                    needs_input: false,
+                })
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<bool, A::Error> {
-                drain_seq(seq).map(|_| false)
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq).map(|_| WireExtras::default())
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut name = None;
+                let mut required = false;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "name" => name = map.next_value::<LenientStr>()?.0,
+                        "isRequired" => required = map.next_value::<LenientFlag>()?.0,
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
                     }
                 }
-                Ok(name.as_deref() == Some("skip"))
+                let skip = name.as_deref() == Some("skip");
+                Ok(WireExtras {
+                    skip,
+                    needs_input: required && !skip,
+                })
             }
         }
         d.deserialize_any(V).map(WireExtraEntry)
     }
 }
 
-/// Legacy `extraSupported: ["skip", ...]`.
-struct WireExtraSupported(bool);
+/// Legacy `extraSupported` / `extraRequired: ["skip", ...]`.
+/// `needs_input` is true when a name other than `skip` is listed.
+struct WireExtraNames(WireExtras);
 
-impl<'de> Deserialize<'de> for WireExtraSupported {
+impl<'de> Deserialize<'de> for WireExtraNames {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = WireExtras;
+            lenient_visitor!(WireExtras);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(WireExtras::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(WireExtras::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(WireExtras::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(WireExtras::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map).map(|_| WireExtras::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = WireExtras::default();
+                while let Some(LenientStr(value)) = seq.next_element()? {
+                    match value.as_deref() {
+                        Some("skip") => out.skip = true,
+                        Some(_) => out.needs_input = true,
+                        None => {}
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(V).map(WireExtraNames)
+    }
+}
+
+/// A boolean field: `true` only for a JSON `true`.
+struct LenientFlag(bool);
+
+impl<'de> Deserialize<'de> for LenientFlag {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
             type Value = bool;
-            lenient_visitor!(bool);
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<bool, E> {
+                Ok(v)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+                Ok(false)
+            }
             fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
                 Ok(false)
             }
@@ -680,20 +755,14 @@ impl<'de> Deserialize<'de> for WireExtraSupported {
             fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
                 Ok(false)
             }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<bool, A::Error> {
+                drain_seq(seq).map(|_| false)
+            }
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
                 drain_map(map).map(|_| false)
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-                let mut skip = false;
-                while let Some(LenientStr(value)) = seq.next_element()? {
-                    if value.as_deref() == Some("skip") {
-                        skip = true;
-                    }
-                }
-                Ok(skip)
-            }
         }
-        d.deserialize_any(V).map(WireExtraSupported)
+        d.deserialize_any(V).map(LenientFlag)
     }
 }
 
