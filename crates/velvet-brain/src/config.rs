@@ -1190,6 +1190,7 @@ const ADDON_KEYS: &[&str] = &[
     "allow_p2p_engine",
     "playback_links",
     "timeout_ms",
+    "catalogs",
 ];
 
 /// Parse one `[addons.<id>]` entry leniently: problems (wrong types, unknown
@@ -1213,7 +1214,7 @@ fn parse_addon_entry(value: toml::Value) -> AddonSecret {
         return preserve(
             &value,
             format!(
-                "{shown}; expected url, name, allow_private_network, allow_p2p_engine, playback_links, timeout_ms"
+                "{shown}; expected url, name, allow_private_network, allow_p2p_engine, playback_links, timeout_ms, catalogs"
             ),
         );
     }
@@ -1884,6 +1885,39 @@ url = "https://n.example.com/x"
                 .addons
                 .contains_key("typo")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saved_addon_catalog_selections_survive_config_reload() {
+        let dir = temp_path("addon-catalog-selections");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.toml");
+        let mut secrets = SecretConfig::default();
+        for (id, catalogs) in [
+            ("selected", Some(vec!["anime:trending".to_string()])),
+            ("disabled", Some(vec![])),
+            ("default", None),
+        ] {
+            secrets.addons.insert(
+                id.into(),
+                AddonSecret {
+                    url: "https://catalog.example.com/manifest.json".into(),
+                    catalogs,
+                    ..Default::default()
+                },
+            );
+        }
+        write_secrets_atomic(&path, &secrets).unwrap();
+        let loaded = read_secrets_file(&path).unwrap();
+        for (id, addon) in &secrets.addons {
+            assert_eq!(loaded.addons[id].problem, None, "{id}");
+            assert_eq!(&loaded.addons[id].catalogs, &addon.catalogs, "{id}");
+        }
+        let wrong: toml::Value =
+            toml::from_str("url = 'https://catalog.example.com'\ncatalogs = 'anime:trending'\n")
+                .unwrap();
+        assert!(parse_addon_entry(wrong).problem.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 
