@@ -12145,3 +12145,82 @@ test("an Up Next episode opens with its Play label already fitted, before any de
   assert.equal(label.textContent, "Play on TV · S1 E2");
   assert.match(node("title-play").getAttribute("aria-label"), /^Play on Living Room · S01 · E02/);
 });
+
+test("Setup addon cards render server catalog choices and save toggles", async () => {
+  const addons = [
+    {
+      id: "indiastreams", name: "IndiaStreams", status: "ok",
+      catalogs: [
+        { key: "movie:popular", name: "Popular Indian Movies", section: "movies", enabled: true, url: "https://private.invalid/secret" },
+        { key: "series:popular", name: "Popular Indian Series", section: "tv", enabled: false },
+        null,
+        { name: "Missing key", section: "movies", enabled: true },
+      ],
+    },
+    {
+      id: "anime-kitsu", name: "Anime Kitsu", status: "ok",
+      catalogs: [{ key: "anime:top", name: "Top Anime", section: "anime", enabled: true }],
+    },
+    { id: "subtitles", name: "OpenSubtitles", status: "ok" },
+    {
+      id: "managed", name: "Managed catalog", status: "ok", managed_on_host: true,
+      catalogs: [{ key: "movie:managed", name: "", section: "movies", enabled: false }],
+    },
+  ];
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, {
+      needs_setup: false, setup_token_required: false, setup_unlocked: true,
+      playback_addon_configured: true, slots: [],
+    }),
+    "GET /api/v1/setup/addons": () => jsonReply(200, { builtin_scrapers: true, max_addons: 16, addons }),
+    "POST /api/v1/setup/addons": (body) => {
+      const addon = addons.find((a) => a.id === body.id);
+      for (const c of addon.catalogs) {
+        if (c && typeof c.key === "string") c.enabled = body.catalogs.includes(c.key);
+      }
+      return jsonReply(200, { addon, persisted: true });
+    },
+  }, { token: "a".repeat(64) });
+
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  const groups = () => byClass(section, "addon-catalogs");
+  const box = (key) => byAction(section, "catalog:" + key);
+  const state = () => findAll(section, (n) => String(n.dataset?.action || "").startsWith("catalog:"))
+    .map((n) => [n.dataset.action, n.checked, n.disabled]);
+  const toggle = async (key) => {
+    const input = box(key);
+    assert.ok(input, "missing catalog checkbox " + key);
+    input.checked = !input.checked;
+    input.dispatch("change");
+    await settle();
+  };
+  const posts = () => calls.filter((c) => c.method === "POST" && c.url === "/api/v1/setup/addons").map((c) => plain(c.body));
+
+  assert.equal(groups().length, 3);
+  assert.deepEqual(state(), [
+    ["catalog:movie:popular", true, false],
+    ["catalog:series:popular", false, false],
+    ["catalog:anime:top", true, false],
+    ["catalog:movie:managed", false, true],
+  ]);
+  assert.match(domStrings(groups()[0]), /Catalogs on Lists/);
+  assert.match(domStrings(groups()[0]), /Popular Indian Movies/);
+  assert.match(domStrings(groups()[0]), /TV/);
+  assert.match(domStrings(groups()[1]), /Anime/);
+  assert.doesNotMatch(domStrings(section), /private\.invalid|Missing key/);
+
+  await toggle("series:popular");
+  await toggle("anime:top");
+  assert.deepEqual(posts(), [
+    { id: "indiastreams", catalogs: ["movie:popular", "series:popular"], validate: false },
+    { id: "anime-kitsu", catalogs: [], validate: false },
+  ]);
+  assert.equal(box("series:popular").checked, true);
+  assert.equal(box("anime:top").checked, false);
+
+  await toggle("anime:top");
+  assert.deepEqual(posts().at(-1), { id: "anime-kitsu", catalogs: ["anime:top"], validate: false });
+  assert.equal(box("anime:top").checked, true);
+});

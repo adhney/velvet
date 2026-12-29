@@ -10927,6 +10927,14 @@
       managed_on_host: raw.managed_on_host === true || privateNetwork || fromEnv,
       playback_links: raw.playback_links === true,
       latest_link: latestAddonLink(raw.recent_plays),
+      catalogs: Array.isArray(raw.catalogs) ? raw.catalogs
+        .filter((c) => c && typeof c.key === "string")
+        .map((c) => ({
+          key: c.key,
+          name: cleanText(c.name) || c.key,
+          section: cleanText(c.section),
+          enabled: c.enabled === true,
+        })) : [],
       status: (cleanText(raw.status) || "unchecked").toLowerCase(),
       problem: cleanText(raw.problem),
     };
