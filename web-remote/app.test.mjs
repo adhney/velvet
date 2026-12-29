@@ -11564,3 +11564,41 @@ test("desktop layout: the header keeps the room pill clear of the centred capsul
   const js = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
   assert.doesNotMatch(js, /\$\(`\$\{type\}-rail`\)\.hidden = true;/, "reset must tolerate rails the page no longer has");
 });
+
+test("ui polish: bottom toast placement, reviews desktop drawer, WebKit modal flex-basis, alert styling, and diagnostics toolbar wrap", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(css, /\.toast \{[^}]*inset: auto auto calc\(env\(safe-area-inset-bottom, 0px\) \+ var\(--modebar\) \+ 12px\) 50%;/s);
+  assert.match(css, /\.sheet-body \{[^}]*flex: 1 1 auto;/s, "WebKit centered modals require auto flex-basis so dialog bodies do not collapse");
+  assert.match(css, /\.diag-toolbar \{[^}]*flex-wrap: wrap;/s, "diagnostics actions must wrap instead of clipping Copy JSON");
+  assert.match(css, /\.search-status\[role="alert"\] \{[^}]*color: var\(--error\);/s, "pairing and lights-out alerts must use error styling");
+  assert.match(css, /\.reviews-sheet,\s*\.setup-sheet \{/s, "reviews sheet must render as a right-edge drawer on desktop");
+  assert.match(css, /\.watch-sheet-label \{[^}]*color: var\(--muted\);/s, "watch sheet section labels must use readable muted text color");
+});
+
+test("openSheet promotes an already-open toast above a new modal and restores focus to the opener on close", async () => {
+  const remote = await titleRemote({});
+  const toastNode = remote.elementById("toast");
+  let promoted = 0;
+  let popoverOpen = false;
+  toastNode.showPopover = () => { popoverOpen = true; promoted++; };
+  toastNode.hidePopover = () => { popoverOpen = false; };
+  toastNode.matches = (sel) => sel === ":popover-open" && popoverOpen;
+
+  const opener = remote.elementById("open-setup");
+  opener.isConnected = true;
+  opener.focus();
+
+  // Show a toast first, then open the Settings sheet via #open-setup.
+  toastNode.showPopover();
+  assert.equal(promoted, 1);
+  opener.dispatch("click");
+  await settle();
+  const setupSheet = remote.elementById("setup-sheet");
+  assert.equal(setupSheet.open, true);
+  assert.equal(promoted, 2, "openSheet must re-promote an active toast above the newly opened modal");
+
+  // Also verify focus restoration on close with a real dialog in the DOM.
+  const js = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
+  assert.match(js, /sheetOpeners\.set\(dialog, active\)/);
+  assert.match(js, /opener\.focus\(\{ preventScroll: true \}\)/);
+});

@@ -1189,14 +1189,15 @@ button {
 /* ---------- Toast ---------- */
 .toast {
   position: fixed;
-  inset: calc(env(safe-area-inset-top, 0px) + 62px) auto auto 50%;
+  inset: auto auto calc(env(safe-area-inset-bottom, 0px) + var(--modebar) + 12px) 50%;
   translate: -50% 0;
   width: max-content;
   max-width: calc(100vw - 32px);
   padding: 10px 18px;
   border-radius: 999px;
-  border: 1px solid var(--divider);
+  border: 1px solid var(--control-border);
   background: var(--control);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.56);
   color: var(--text);
   font-size: 14px;
   text-align: center;
@@ -1215,7 +1216,7 @@ button {
     display 180ms allow-discrete;
 }
 .toast:popover-open { pointer-events: auto; }
-.toast:not(:popover-open) { display: none; opacity: 0; transform: translateY(-8px); transition-duration: 180ms; }
+.toast:not(:popover-open) { display: none; opacity: 0; transform: translateY(8px); transition-duration: 180ms; }
 @starting-style { .toast:popover-open { opacity: 0; transform: translateY(-8px); } }
 @supports not selector(:popover-open) {
   .toast { display: flex; }
@@ -1291,15 +1292,17 @@ button {
 .search-sheet { height: calc(100dvh - env(safe-area-inset-top, 0px) - 12px); max-height: none; }
 .pairing-sheet { max-height: 88dvh; }
 
-.sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 18px 16px 8px 20px; touch-action: none; }
+.sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 16px 10px; touch-action: none; }
 .sheet-head h2 { font: 500 22px/1.15 var(--font-display); text-wrap: balance; }
 .sheet-head .icon-button { background: var(--plate); }
 .sheet-body {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 4px 16px calc(env(safe-area-inset-bottom, 0px) + 20px);
+  scrollbar-width: thin;
+  scrollbar-color: var(--control-border) transparent;
+  padding: 6px 16px calc(env(safe-area-inset-bottom, 0px) + 20px);
 }
 /* Any scrollable flex-column sheet body (.title-body, .connection-body, .lights-out-form):
    keep direct children from shrinking to 0px when overflow:hidden items meet a long list. */
@@ -1369,6 +1372,17 @@ button {
 
 .search-status { color: var(--muted); font-size: 14px; padding: 6px 4px; }
 .search-status:empty { display: none; }
+.search-status[role="alert"] {
+  margin: 0 0 10px;
+  padding: 10px 14px 10px 16px;
+  border-radius: 12px;
+  border: 1px solid rgb(229 160 154 / 0.36);
+  background: rgb(229 160 154 / 0.08);
+  box-shadow: inset 3px 0 0 var(--error);
+  color: var(--error);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
 .text-button {
   min-height: 44px;
   padding: 0 6px;
@@ -1510,7 +1524,7 @@ button {
 .pair-manual[open] .pair-manual-summary::after { transform: rotate(225deg); }
 .pair-feedback { margin-top: 8px; font-size: 13px; color: var(--muted); }
 .pair-feedback[data-state="ok"] { color: var(--online); }
-.pair-feedback[data-state="error"] { color: #e5a09a; }
+.pair-feedback[data-state="error"] { color: var(--error); }
 .pair-status-title { font: 500 16px/1.3 var(--font-body); color: var(--text); margin-bottom: 4px; }
 .pair-status .pair-hint { margin-bottom: 0; }
 .pair-add-head {
@@ -1619,9 +1633,9 @@ button {
   text-decoration: none;
 }
 .away-recovery-hint {
-  margin: 0 0 10px;
-  padding: 8px 12px;
-  border-radius: 12px;
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 14px;
   background: var(--surface);
   border: 1px solid var(--divider);
   color: var(--muted);
@@ -1700,7 +1714,7 @@ button {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0;
-  margin: 0 16px 8px;
+  margin: 0 16px 10px;
   padding: 0;
   border-radius: 0;
   border: 0;
@@ -1777,10 +1791,11 @@ button {
 }
 
 .inline-alert {
-  padding: 12px 14px;
+  padding: 12px 14px 12px 16px;
   border-radius: 14px;
   border: 1px solid rgb(229 160 154 / 0.36);
   background: rgb(229 160 154 / 0.08);
+  box-shadow: inset 3px 0 0 var(--error);
   color: var(--error);
   font-size: 13.5px;
   line-height: 1.45;
@@ -2623,12 +2638,13 @@ button {
 /* ---------- Diagnostics tab ---------- */
 .diag-toolbar {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: stretch;
 }
-.diag-action { flex: 1 1 auto; }
+.diag-action { flex: 1 1 200px; }
 .diag-action[aria-busy="true"] .btn-icon { animation: spin 0.72s linear infinite; }
-.diag-copy { flex: 0 0 auto; }
+.diag-copy { flex: 1 1 auto; }
 
 .diag-content { display: flex; flex-direction: column; gap: 12px; }
 .diag-card {
@@ -3600,6 +3616,8 @@ button {
 /* ---------- Hover only where a real pointer exists ---------- */
 @media (hover: hover) and (pointer: fine) {
   .icon-button:hover, .chip-button:hover { background: var(--plate); color: var(--text); }
+  .sheet-head .icon-button:hover, .title-close:hover { background: var(--control); color: var(--text); }
+  .toast-action:hover { background: var(--surface); }
   .sheet-head .icon-button:hover { background: var(--plate); color: var(--text); }
   .device:hover:not(:disabled), .search-open:hover, .now-next:hover { border-color: var(--control-border); background: var(--plate); }
   .device[aria-checked="true"]:hover:not(:disabled) { border-color: var(--lamp); }
@@ -3660,7 +3678,6 @@ button {
   .top { gap: 6px; }
   .top-actions { gap: 4px; }
   .link-state { padding: 0 10px; font-size: 12.5px; }
-  .diag-toolbar { flex-direction: column; }
   .oauth-code { font-size: 20px; }
 }
 
@@ -3688,6 +3705,9 @@ button {
 
 /* ---------- Landscape phones ---------- */
 @media (orientation: landscape) and (max-height: 520px) {
+  .toast { inset: auto auto calc(env(safe-area-inset-bottom, 0px) + 12px) 50%; }
+  .sheet-head { padding: 12px 16px 6px; }
+  .sheet-tabs [role="tab"] { min-height: 38px; }
   /* The thumb zone owns column 2 top to bottom: size the D-pad from what is
      left after the mode bar, the home-indicator inset, the app padding,
      the Back/Home/Trailer/Search row and two gaps, so the keys clear the bar.
@@ -3863,7 +3883,7 @@ button {
 .hop-name { color: var(--muted); font: 500 18px/1.2 var(--font-display); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hop-count { flex: none; color: var(--control-border); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 
-.connection-sheet { height: calc(100dvh - env(safe-area-inset-top, 0px) - 12px); max-height: none; background: var(--canvas); }
+.connection-sheet { height: calc(100dvh - env(safe-area-inset-top, 0px) - 12px); max-height: none; }
 .connection-head { align-items: flex-start; padding-top: 18px; }
 .connection-head .eyebrow { margin-bottom: 4px; overflow-wrap: anywhere; }
 .connection-head h2 { font: 500 30px/1.1 var(--font-display); text-wrap: balance; overflow-wrap: anywhere; }
@@ -4045,7 +4065,8 @@ button {
 }
 .profile-help { font: 400 13px/1.5 var(--font-body); color: var(--muted); overflow-wrap: anywhere; }
 #profile-matching [role="radio"] { min-height: 44px; padding: 0 2px; }
-#profile-matching-help { min-height: 3em; }
+#profile-matching-help { min-height: 2.8em; }
+#profile-matching-help:empty { display: none; min-height: 0; }
 .profile-form .profile-delete { color: var(--error); min-height: 44px; }
 .profile-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
 .profile-actions button { flex: 1 1 128px; }
@@ -4680,7 +4701,7 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
 /* Micro-caps, as the Title Detail connection roles: Pewter, Bold, +0.12em. */
 .watch-sheet-label {
   margin: 2px 4px 8px;
-  color: var(--control-border);
+  color: var(--muted);
   font: 700 10.5px/1.3 var(--font-body);
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -5063,11 +5084,16 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     clip-path: none;
   }
 
+  .sheet-head { padding: 20px 20px 12px; }
+  .sheet-body { padding: 6px 20px 24px; }
+  .sheet-tabs { margin: 0 20px 12px; }
+
   /* Reading & catalog sheets become right-edge editorial drawers on desktop/tablet. */
   .search-sheet,
   .title-sheet,
   .connection-sheet,
   .prints-sheet,
+  .reviews-sheet,
   .setup-sheet {
     margin: 0 0 0 auto;
     width: min(480px, 92vw);
@@ -5083,11 +5109,13 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .title-sheet::before,
   .connection-sheet::before,
   .prints-sheet::before,
+  .reviews-sheet::before,
   .setup-sheet::before { display: none; }
   .search-sheet[open],
   .title-sheet[open],
   .connection-sheet[open],
   .prints-sheet[open],
+  .reviews-sheet[open],
   .setup-sheet[open] {
     transform: translateX(0);
   }
@@ -5096,6 +5124,7 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     .title-sheet[open],
     .connection-sheet[open],
     .prints-sheet[open],
+    .reviews-sheet[open],
     .setup-sheet[open] {
       transform: translateX(100%);
     }
@@ -5165,6 +5194,9 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .app {
     padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 32px);
   }
+  .toast {
+    inset: auto auto calc(env(safe-area-inset-bottom, 0px) + 24px) 50%;
+  }
   /* Reserve the centered capsule lane so .link-state ellipsizes cleanly and never collides with .modebar. */
   .app .link-state {
     max-width: max(0px, calc((100% - 392px) / 2 - 102px));
@@ -5214,6 +5246,7 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
      does not take the header's cell and push the header and now-playing down a row. */
   .app[data-mode="remote"]:not([data-here="true"]) > .ptr-indicator { grid-column: 1 / -1; grid-row: 1; }
   .app[data-mode="remote"]:not([data-here="true"]) .top { grid-column: 1 / -1; grid-row: 1; }
+  .app[data-mode="remote"]:not([data-here="true"]) .away-recovery-hint,
   .app[data-mode="remote"]:not([data-here="true"]) .setup-banner,
   .app[data-mode="remote"]:not([data-here="true"]) .devices,
   .app[data-mode="remote"]:not([data-here="true"]) .now { grid-column: 1; }
@@ -6282,9 +6315,11 @@ html[data-input="key"] .watch-ready:not([hidden]) {
   flex-direction: column;
   gap: 4px;
 }
-.reviews-sheet {
-  height: calc(100dvh - env(safe-area-inset-top, 0px) - 12px);
-  max-height: none;
+@media (max-width: 767px), (max-height: 539px) {
+  .reviews-sheet {
+    height: calc(100dvh - env(safe-area-inset-top, 0px) - 12px);
+    max-height: none;
+  }
 }
 .reviews-sheet-body {
   display: flex;

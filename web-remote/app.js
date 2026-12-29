@@ -3088,6 +3088,8 @@
   const sheetOrder = new Map();
   let sheetSeq = 0;
 
+  const sheetOpeners = new WeakMap();
+
   function openSheet(dialog) {
     cancelReturnToRemote();
     stopAllHolds();
@@ -3100,11 +3102,28 @@
       }
       return;
     }
+    const active = document.activeElement;
+    if (active && active !== document.body && !dialog.contains(active)) {
+      sheetOpeners.set(dialog, active);
+    }
     dialog.showModal();
     sheetOrder.set(dialog, ++sheetSeq);
+    const toastNode = $("toast");
+    if (toastNode?.showPopover && toastNode.matches?.(":popover-open")) {
+      toastNode.hidePopover?.();
+      toastNode.showPopover();
+      toastLayerSeq = sheetSeq;
+    }
   }
 
   for (const dialog of document.querySelectorAll("dialog")) {
+    dialog.addEventListener("close", () => {
+      const opener = sheetOpeners.get(dialog);
+      sheetOpeners.delete(dialog);
+      if (opener && opener.isConnected && typeof opener.focus === "function" && !document.querySelector("dialog[open]")) {
+        opener.focus({ preventScroll: true });
+      }
+    });
     let backdropDown = false;
     dialog.addEventListener("pointerdown", (event) => {
       if (event.target !== dialog) { backdropDown = false; return; }
