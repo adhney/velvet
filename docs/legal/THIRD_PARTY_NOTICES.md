@@ -19,9 +19,9 @@ This repository vendors or bundles the following third-party source libraries an
 | Kiln | `v1.0.0-rc.1` (`50b3a05`) | [`client-tv/engine/build.zig.zon`](../../client-tv/engine/build.zig.zon) (`0xBreadguy/kiln`) | MIT | TV engine micro-engine (`kiln`, `kiln-core`) across Android TV, simulator, and webOS Wasm32 |
 | Clay | `0.14` | Provided via Kiln `v1.0.0-rc.1` (`deps/clay.h`) | zlib/libpng | Shipped in TV engine & simulator |
 | `stb_truetype` | `1.28` | Provided via Kiln `v1.0.0-rc.1` (`deps/stb_truetype.h`) | MIT or Public Domain (Unlicense) | Host-only simulator synthetic Clearlogo tool (excluded from Android `.so`) |
-| Fraunces | `1.000` (`SOFT=100`, `opsz=72`) | `client-tv/engine/assets/Fraunces-SoftSemiBold.ttf`, `client-tv/web-shell/fonts/fraunces-soft-semibold.woff2`, `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2` | SIL OFL 1.1 | Brand display, wordmark, and editorial titles across TV engine, webOS, Web Remote, and `getvelvet.tv` |
-| Plus Jakarta Sans | `2.7` | `client-tv/engine/assets/PlusJakartaSans-{Regular,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`, `client-tv/web-shell/fonts/plus-jakarta-sans-*.woff2`, `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | SIL OFL 1.1 | Primary UI & display typeface across TV, webOS, Web Remote, and `getvelvet.tv` |
-| JetBrains Mono | `2.304` | `client-tv/engine/assets/JetBrainsMono-Medium.ttf`, `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`, `client-tv/web-shell/fonts/jetbrains-mono-medium.woff2`, `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | SIL OFL 1.1 | Tabular clocks, timecodes, pair codes, and technical copy |
+| Fraunces | `1.000` (`SOFT=100`, `opsz=72`) | `client-tv/engine/assets/Fraunces-SoftSemiBold.ttf`, `client-tv/web-shell/fonts/fraunces-soft-semibold.woff2`, `web-remote/fonts/fraunces-soft-semibold.woff2`, `site/public/assets/fonts/fraunces-variable.woff2` | SIL OFL 1.1 | Brand display, wordmark, and editorial titles across TV engine, webOS, Web Remote, and `getvelvet.tv` |
+| Plus Jakarta Sans | `2.7` | `client-tv/engine/assets/PlusJakartaSans-{Regular,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`, `client-tv/web-shell/fonts/plus-jakarta-sans-*.woff2`, `web-remote/fonts/plus-jakarta-sans-*.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | SIL OFL 1.1 | Primary UI & display typeface across TV, webOS, Web Remote, and `getvelvet.tv` |
+| JetBrains Mono | `2.304` | `client-tv/engine/assets/JetBrainsMono-Medium.ttf`, `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`, `client-tv/web-shell/fonts/jetbrains-mono-medium.woff2`, `web-remote/fonts/jetbrains-mono-medium.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | SIL OFL 1.1 | Tabular clocks, timecodes, pair codes, and technical copy |
 | Noto Sans | `2.015` | `client-tv/android/app/src/main/assets/fonts/NotoSans-{Regular,Medium,MediumItalic,Bold,BoldItalic}.ttf`, `client-tv/web-shell/fonts/noto-sans-*.woff2`, `web-remote/fonts/noto-sans-*.woff2` | SIL OFL 1.1 | Android subtitles, webOS caption/script fallback, Web Remote script fallback |
 
 ---
@@ -60,7 +60,7 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
 - **Files:**
   - `client-tv/engine/assets/Fraunces-SoftSemiBold.ttf`
   - `client-tv/web-shell/fonts/fraunces-soft-semibold.woff2`
-  - `web-remote/fonts/fraunces-variable.woff2`
+  - `web-remote/fonts/fraunces-soft-semibold.woff2`
   - `site/public/assets/fonts/fraunces-variable.woff2`
 - **Copyright:** `Copyright 2020 The Fraunces Project Authors (https://github.com/undercasetype/Fraunces)`
 - **License:** SIL Open Font License, Version 1.1 ([`web-remote/fonts/Fraunces-OFL.txt`](../../web-remote/fonts/Fraunces-OFL.txt))
@@ -71,7 +71,7 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
   - `client-tv/engine/assets/PlusJakartaSans-{Regular,Bold}.ttf`
   - `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`
   - `client-tv/web-shell/fonts/plus-jakarta-sans-*.woff2`
-  - `web-remote/fonts/plus-jakarta-sans-variable.woff2`
+  - `web-remote/fonts/plus-jakarta-sans-*.woff2`
   - `site/public/assets/fonts/plus-jakarta-sans-variable.woff2`
 - **Copyright:** `Copyright 2020 The Plus Jakarta Sans Project Authors (https://github.com/tokotype/PlusJakartaSans)`
 - **License:** SIL Open Font License, Version 1.1
@@ -82,7 +82,7 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
   - `client-tv/engine/assets/JetBrainsMono-Medium.ttf`
   - `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`
   - `client-tv/web-shell/fonts/jetbrains-mono-medium.woff2`
-  - `web-remote/fonts/jetbrains-mono-variable.woff2`
+  - `web-remote/fonts/jetbrains-mono-medium.woff2`
   - `site/public/assets/fonts/jetbrains-mono-variable.woff2`
 - **Copyright:** `Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)`
 - **License:** SIL Open Font License, Version 1.1

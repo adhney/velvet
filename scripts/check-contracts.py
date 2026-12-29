@@ -478,23 +478,37 @@ def check_toolchain_pins() -> None:
 
 
 def check_web_font_budgets() -> None:
-    budgets = {
-        "web-remote/fonts/fraunces-variable.woff2": 48 * 1024,
-        "web-remote/fonts/plus-jakarta-sans-variable.woff2": 40 * 1024,
-        "web-remote/fonts/jetbrains-mono-variable.woff2": 40 * 1024,
-        "web-remote/fonts/noto-sans-regular.woff2": 32 * 1024,
-        "web-remote/fonts/noto-sans-medium.woff2": 32 * 1024,
-        "web-remote/fonts/noto-sans-bold.woff2": 32 * 1024,
+    # The static cuts the remote loads.
+    loaded = {
+        "fraunces-soft-semibold.woff2": 24 * 1024,
+        "plus-jakarta-sans-regular.woff2": 16 * 1024,
+        "plus-jakarta-sans-semibold.woff2": 16 * 1024,
+        "plus-jakarta-sans-bold.woff2": 16 * 1024,
+        "jetbrains-mono-medium.woff2": 24 * 1024,
+        "noto-sans-regular.woff2": 32 * 1024,
+        "noto-sans-medium.woff2": 32 * 1024,
+        "noto-sans-bold.woff2": 32 * 1024,
     }
-    for rel, cap in budgets.items():
-        p = ROOT / rel
-        size = p.stat().st_size
-        if size >= cap:
-            raise AssertionError(f"{rel} is {size} bytes (budget < {cap} bytes)")
-    for retired in ("web-remote/fonts/newsreader-regular.woff2", "web-remote/fonts/inter-variable.woff2"):
-        if (ROOT / retired).exists():
-            raise AssertionError(f"Retired font asset must not be bundled: {retired}")
-    print("  [ok] Web remote subsetted font budgets within limits")
+    # getvelvet.tv's variable fonts. They live in site/ so the Brain, which embeds web-remote/, never carries them.
+    site_masters = {
+        "fraunces-variable.woff2": 48 * 1024,
+        "plus-jakarta-sans-variable.woff2": 40 * 1024,
+        "jetbrains-mono-variable.woff2": 40 * 1024,
+    }
+    for fonts, budgets in (("web-remote/fonts", loaded), ("site/public/assets/fonts", site_masters)):
+        shipped = {p.name: p.stat().st_size for p in (ROOT / fonts).glob("*.woff2")}
+        if shipped.keys() != budgets.keys():
+            raise AssertionError(
+                f"{fonts}/*.woff2 must each have a budget: unbudgeted {sorted(shipped.keys() - budgets.keys())}, "
+                f"missing {sorted(budgets.keys() - shipped.keys())}"
+            )
+        for name, size in shipped.items():
+            if size >= budgets[name]:
+                raise AssertionError(f"{fonts}/{name} is {size} bytes (budget < {budgets[name]} bytes)")
+    faces = set(re.findall(r'url\("fonts/([^"]+)"\)', (ROOT / "web-remote/styles.css").read_text(encoding="utf-8")))
+    if faces != loaded.keys():
+        raise AssertionError(f"web-remote/styles.css loads {sorted(faces)}, expected {sorted(loaded)}")
+    print(f"  [ok] {len(loaded)} web remote and {len(site_masters)} site fonts are within budget, and styles.css loads only the static cuts")
 
 
 def check_goose_freshness() -> None:
