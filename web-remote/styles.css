@@ -1353,7 +1353,7 @@ button {
 .filters button {
   position: relative;
   z-index: 1;
-  min-height: 40px;
+  min-height: 44px;
   border-radius: 9px;
   background: transparent;
   color: var(--muted);
@@ -2259,7 +2259,7 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  min-height: 36px;
+  min-height: 44px;
   cursor: pointer;
 }
 .setup-optional-summary::-webkit-details-marker { display: none; }
@@ -2831,7 +2831,7 @@ button {
   gap: 5px;
 }
 .audio-option {
-  min-height: 40px;
+  min-height: 44px;
   padding: 6px 6px;
   border-radius: 10px;
   border: 1px solid var(--divider);
@@ -3130,7 +3130,7 @@ button {
   align-items: center;
   justify-content: center;
   min-width: 0;
-  min-height: 42px;
+  min-height: 44px;
   padding: 0 8px;
   border-radius: 0;
   color: color-mix(in srgb, var(--muted) 72%, transparent);
@@ -3639,6 +3639,16 @@ button {
 .print-facts { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .print-why { color: var(--muted); font-size: 12.5px; }
 
+/* These keep their quiet size; the area that answers a thumb is 44px tall. */
+.compact-link, .ext-link, .btn-compact, .subtle-toggle, .review-expand, .watch-sub-pill, .sleep-pill, .viewer-tag-remove { position: relative; }
+.compact-link::after, .ext-link::after, .subtle-toggle::after, .review-expand::after, .btn-compact::after,
+.watch-sub-pill::after, .watch-skip-pill::after, .sleep-pill::after, .viewer-tag-remove::after, .pref-segment [role="radio"]::after {
+  content: "";
+  position: absolute;
+  inset: -5px 0;
+}
+.viewer-tag-remove::after { inset: -10px; }
+
 /* ---------- Hover only where a real pointer exists ---------- */
 @media (hover: hover) and (pointer: fine) {
   .icon-button:hover, .chip-button:hover { background: var(--plate); color: var(--text); }
@@ -3741,7 +3751,6 @@ button {
 @media (orientation: landscape) and (max-height: 520px) {
   .toast { inset: auto auto calc(env(safe-area-inset-bottom, 0px) + 12px) 50%; }
   .sheet-head { padding: 12px 16px 6px; }
-  .sheet-tabs [role="tab"] { min-height: 38px; }
   /* The thumb zone owns column 2 top to bottom: size the D-pad from what is
      left after the mode bar, the home-indicator inset, the app padding,
      the Back/Home/Trailer/Search row and two gaps, so the keys clear the bar.
@@ -3894,9 +3903,11 @@ button {
 .conn-name {
   color: var(--muted);
   font: 600 17px/1.2 var(--font-display);
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
   transition: color var(--press);
 }
 .conn-chip:active { transform: scale(var(--press-md)); border-color: var(--lamp-rim); transition-duration: 0ms; }
@@ -4117,6 +4128,16 @@ button {
   font: 400 16px/1.3 var(--font-body);
   text-overflow: ellipsis;
 }
+/* The browser's own select paints lighter than the text fields beside it. */
+.profile-field select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 34px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: right 17px center, right 12px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
 .profile-help { font: 400 13px/1.5 var(--font-body); color: var(--muted); overflow-wrap: anywhere; }
 #profile-matching [role="radio"] { min-height: 44px; padding: 0 2px; }
 #profile-matching-help { min-height: 2.8em; }
@@ -4164,8 +4185,8 @@ button {
 .profile-toggle-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; font: 500 14px/1.35 var(--font-body); color: var(--text); }
 .profile-toggle input[type="checkbox"] {
   flex: none;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   margin: 0;
   accent-color: var(--dye-with);
 }
@@ -4186,8 +4207,8 @@ button {
 }
 .profile-library-item input[type="checkbox"] {
   flex: none;
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   margin: 0;
   accent-color: var(--dye-with);
 }
@@ -5045,7 +5066,31 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
 
 @media (orientation: landscape) and (max-height: 520px) {
   .app[data-here="true"] .now { grid-column: 1 / -1; }
-  .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage { max-height: 70dvh; aspect-ratio: auto; height: 70dvh; }
+  .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage { max-height: 62dvh; aspect-ratio: auto; height: 62dvh; }
+  /* Sideways the picture needs the height: the tabs return with the phone upright. */
+  .app[data-here="true"]:not([data-mode="browse"]) { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px); }
+  .app[data-here="true"]:not([data-mode="browse"]) ~ .modebar { display: none; }
+}
+
+/* Watch Here on shorter phones: the last controls clear the mode bar with less scrolling. */
+@media (max-height: 740px) and (max-width: 599px) {
+  .watch-ready { min-height: 0; padding: 12px 16px; gap: 12px; }
+  .watch-ready-art { width: 48px; height: 72px; }
+  .watch-ready-note { font-size: 13px; padding: 8px 12px; }
+  .watch-ready-commit { min-height: 50px; }
+  .watch-ready-cancel { min-height: 44px; }
+  .watch-body { padding-top: 6px; }
+  .watch-bedside { margin-top: 4px; }
+  .watch-night.watch-night-inline { min-height: 46px; padding-block: 5px; }
+  .watch-sleep-bar { padding-block: 6px 8px; gap: 5px; }
+  .watch-chips .chip-button { min-height: 46px; }
+}
+/* The shortest phones: the two choices share one row so neither hides behind the mode bar. */
+@media (max-height: 600px) and (max-width: 599px) {
+  .watch-ready-actions { flex-direction: row; }
+  .watch-ready-commit { flex: 1 1 auto; width: auto; min-width: 0; padding: 0 12px; }
+  .watch-ready-commit .icon { display: none; }
+  .watch-ready-cancel { flex: none; width: auto; min-height: 50px; padding-inline: 14px; }
 }
 
 /* ---------- Watch here: the Audio and Subtitles pickers ---------- */
@@ -5279,6 +5324,7 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
 .episodes .episodes-head .rail-heading { margin: 4px 0 0; }
 .season-watched { flex: none; font-size: 13.5px; }
 .season-watched[data-watched="true"] { color: var(--muted); }
+.season-pills .chip { min-height: 44px; }
 .season-pills .chip[data-watched="true"]::after { content: "\2713"; margin-left: 6px; opacity: 0.8; }
 .episode-watched { margin-top: 6px; opacity: 0.5; transition: opacity var(--press), color var(--press), transform var(--press) var(--ease-out); }
 .episode-watched .icon { width: 20px; height: 20px; }
