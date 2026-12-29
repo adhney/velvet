@@ -58,11 +58,10 @@ pub use adapter_secrets::{
     AdapterSecret, DEFAULT_ADAPTER_TIMEOUT_MS, MAX_ADAPTER_TIMEOUT_MS, MAX_ADAPTERS,
     MIN_ADAPTER_TIMEOUT_MS, adapter_timeout_ms, is_reserved_adapter_id, valid_adapter_id,
 };
-pub use addon_caps::{CatalogDescriptor, MAX_ADDON_CATALOG_SELECTION};
+pub use addon_caps::MAX_ADDON_CATALOG_SELECTION;
 pub use addon_catalogs::{
-    ADDON_CATALOG_FEED_PREFIX, CATALOG_PAGE_SIZE, CatalogPage, KITSU_ONLY_PREFIX,
-    addon_catalog_feed_id, catalog_key, is_addon_catalog_feed, parse_addon_catalog_feed,
-    section_for_catalog_type, valid_catalog_key,
+    ADDON_CATALOG_FEED_PREFIX, CatalogPage, KITSU_ONLY_PREFIX, is_addon_catalog_feed,
+    parse_addon_catalog_feed, section_for_catalog_type, valid_catalog_key,
 };
 pub use addon_subtitles::{
     AddonSubtitle, AddonSubtitleSource, FetchedSubtitle, Validation, normalize_subtitle_lang,
@@ -3000,20 +2999,7 @@ impl PluginHost {
                 let caps =
                     addon_caps::caps_for(&cache, &addon, &transport, addon_caps::Cold::Refresh)
                         .await?;
-                let selection = addon.catalogs.as_deref();
-                let choices = caps
-                    .catalogs
-                    .iter()
-                    .filter_map(|c| {
-                        let section = addon_catalogs::section_for_catalog_type(&c.type_)?;
-                        Some(velvet_proto::AddonCatalogChoice {
-                            key: addon_catalogs::catalog_key(&c.type_, &c.id),
-                            name: c.name.clone(),
-                            section: section.into(),
-                            enabled: addon_catalogs::catalog_enabled(selection, &caps, c),
-                        })
-                    })
-                    .collect::<Vec<_>>();
+                let choices = addon_catalogs::catalog_choices_for(&addon, &caps);
                 Some((addon.id.clone(), choices))
             });
         }

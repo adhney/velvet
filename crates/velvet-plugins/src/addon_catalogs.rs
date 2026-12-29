@@ -11,9 +11,11 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use velvet_proto::{AdaptivePalette, DiscoveryCategory, ExternalIds, MediaItem, MediaKind};
+use velvet_proto::{
+    AdaptivePalette, AddonCatalogChoice, DiscoveryCategory, ExternalIds, MediaItem, MediaKind,
+};
 
-use crate::addon_caps::{CatalogDescriptor, ManifestCaps, valid_catalog_id};
+use crate::addon_caps::{CatalogDescriptor, ManifestCaps, valid_catalog_id, valid_catalog_token};
 use crate::addons::{
     AddonError, LenientStr, StremioAddon, drain_map, drain_seq, get_body, lenient_visitor,
     sanitize_label, valid_addon_id, valid_imdb_id,
@@ -22,15 +24,14 @@ use crate::transport::HttpTransport;
 
 /// Prefixed feed ids for Stremio addon catalogs in `/api/v1/discovery`.
 pub const ADDON_CATALOG_FEED_PREFIX: &str = "addoncat:";
-/// Stremio's usual catalog page step when `skip` is supported.
-pub const CATALOG_PAGE_SIZE: u32 = 100;
 /// Catalog JSON responses are typically small; keep the same hard cap as
 /// stream scrapes so a hostile body cannot grow past the transport limit.
 pub(crate) const MAX_CATALOG_BYTES: usize = crate::transport::MAX_RESPONSE_BYTES;
 /// Metas kept per catalog page (same ceiling as guest catalog lists).
 const MAX_METAS: usize = crate::MAX_GUEST_LIST_ITEMS;
-/// Longest catalog type / id token accepted into a feed key.
-const MAX_FEED_TOKEN_BYTES: usize = 64;
+/// Longest feed id served. TV engines keep the requested feed key in a 96-byte
+/// buffer, so a longer id would come back cut off and unknown.
+const MAX_FEED_ID_BYTES: usize = 96;
 
 /// One resolved catalog shelf: the addon that serves it and the descriptor
 /// from that addon's manifest.
@@ -50,30 +51,26 @@ pub fn is_addon_catalog_feed(feed: &str) -> bool {
 /// `catalog_id` may itself contain `:` (Stremio allows any unique string), so
 /// everything after the third segment is the catalog id.
 pub fn parse_addon_catalog_feed(feed: &str) -> Option<(&str, &str, &str)> {
+    if feed.len() > MAX_FEED_ID_BYTES {
+        return None;
+    }
     let rest = feed.strip_prefix(ADDON_CATALOG_FEED_PREFIX)?;
     let (addon_id, rest) = rest.split_once(':')?;
     let (type_, catalog_id) = rest.split_once(':')?;
-    if !valid_addon_id(addon_id) || !valid_feed_token(type_) || !valid_catalog_id(catalog_id) {
+    if !valid_addon_id(addon_id) || !valid_catalog_token(type_) || !valid_catalog_id(catalog_id) {
         return None;
     }
     Some((addon_id, type_, catalog_id))
 }
 
-/// Build an opaque feed id for one catalog of a configured addon.
+/// Build an opaque feed id for one catalog of a configured addon. `None` when
+/// a part is not a valid token or the id is too long for TV engines.
 pub fn addon_catalog_feed_id(addon_id: &str, type_: &str, catalog_id: &str) -> Option<String> {
-    if !valid_addon_id(addon_id) || !valid_feed_token(type_) || !valid_catalog_id(catalog_id) {
+    if !valid_addon_id(addon_id) || !valid_catalog_token(type_) || !valid_catalog_id(catalog_id) {
         return None;
     }
-    Some(format!(
-        "{ADDON_CATALOG_FEED_PREFIX}{addon_id}:{type_}:{catalog_id}"
-    ))
-}
-
-fn valid_feed_token(token: &str) -> bool {
-    (1..=MAX_FEED_TOKEN_BYTES).contains(&token.len())
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    let feed = format!("{ADDON_CATALOG_FEED_PREFIX}{addon_id}:{type_}:{catalog_id}");
+    (feed.len() <= MAX_FEED_ID_BYTES).then_some(feed)
 }
 
 /// Map a Stremio catalog `type` onto a Velvet discovery section.
@@ -119,7 +116,9 @@ pub fn catalog_enabled(
 /// True when `key` is a well-formed `<type>:<catalog_id>` selection key.
 pub fn valid_catalog_key(key: &str) -> bool {
     key.split_once(':').is_some_and(|(type_, id)| {
-        valid_feed_token(type_) && section_for_catalog_type(type_).is_some() && valid_catalog_id(id)
+        valid_catalog_token(type_)
+            && section_for_catalog_type(type_).is_some()
+            && valid_catalog_id(id)
     })
 }
 
@@ -128,31 +127,45 @@ pub fn discovery_categories_for(
     addon: &StremioAddon,
     caps: &ManifestCaps,
 ) -> Vec<DiscoveryCategory> {
-    let usable: Vec<&CatalogDescriptor> = caps
-        .catalogs
-        .iter()
-        .filter(|c| section_for_catalog_type(&c.type_).is_some() && valid_catalog_id(&c.id))
-        .collect();
     let selection = addon.catalogs.as_deref();
-    let usable: Vec<&CatalogDescriptor> = usable
-        .into_iter()
-        .filter(|c| catalog_enabled(selection, caps, c))
+    let enabled: Vec<_> = servable_catalogs(addon, caps)
+        .filter(|(c, ..)| catalog_enabled(selection, caps, c))
         .collect();
-    let multi = usable.len() > 1;
-    usable
+    let multi = enabled.len() > 1;
+    enabled
         .into_iter()
-        .filter_map(|c| {
-            let section = section_for_catalog_type(&c.type_)?;
-            let id = addon_catalog_feed_id(&addon.id, &c.type_, &c.id)?;
-            let label = catalog_label(&addon.name, &c.name, multi);
-            Some(DiscoveryCategory {
-                id,
-                label,
-                group: "list".into(),
-                section: section.into(),
-            })
+        .map(|(c, section, id)| DiscoveryCategory {
+            id,
+            label: catalog_label(&addon.name, &c.name, multi),
+            group: "list".into(),
+            section: section.into(),
         })
         .collect()
+}
+
+/// Every catalog of `addon` that setup can offer, with its current choice.
+pub fn catalog_choices_for(addon: &StremioAddon, caps: &ManifestCaps) -> Vec<AddonCatalogChoice> {
+    let selection = addon.catalogs.as_deref();
+    servable_catalogs(addon, caps)
+        .map(|(c, section, _)| AddonCatalogChoice {
+            key: catalog_key(&c.type_, &c.id),
+            name: c.name.clone(),
+            section: section.into(),
+            enabled: catalog_enabled(selection, caps, c),
+        })
+        .collect()
+}
+
+/// The advertised catalogs Velvet can serve, with their section and feed id.
+fn servable_catalogs<'a>(
+    addon: &'a StremioAddon,
+    caps: &'a ManifestCaps,
+) -> impl Iterator<Item = (&'a CatalogDescriptor, &'static str, String)> {
+    caps.catalogs.iter().filter_map(|c| {
+        let section = section_for_catalog_type(&c.type_)?;
+        let id = addon_catalog_feed_id(&addon.id, &c.type_, &c.id)?;
+        Some((c, section, id))
+    })
 }
 
 fn catalog_label(addon_name: &str, catalog_name: &str, multi: bool) -> String {
@@ -176,16 +189,6 @@ pub struct CatalogPage {
     /// Metas the addon returned, before mapping drops unusable ones. This is
     /// the addon's page size, which later pages use as their `skip` step.
     pub raw_count: u32,
-}
-
-impl CatalogPage {
-    /// Kitsu-only entries (`anime:kitsu-<id>`), which Velvet cannot open yet.
-    pub fn kitsu_only_ids(&self) -> impl Iterator<Item = &str> {
-        self.items
-            .iter()
-            .map(|item| item.id.as_str())
-            .filter(|id| id.starts_with(KITSU_ONLY_PREFIX))
-    }
 }
 
 /// Card id prefix of a Kitsu-only catalog entry.
@@ -557,15 +560,15 @@ fn normalize_meta_ids(raw_id: &str, kind: MediaKind) -> Option<(ExternalIds, Str
         ));
     }
     if let Some(kitsu) = raw_id.strip_prefix("kitsu:").and_then(parse_positive_id) {
-        // Kitsu-only cards stay browseable; stream scrapes still learn the
-        // kitsu id from work-identity when the title is linked later.
+        // The Brain swaps this id for the native `work:<id>` card, or drops
+        // the entry when the identity graph does not know it.
         return Some((
             ExternalIds {
                 tmdb: None,
                 imdb: None,
                 trakt: None,
             },
-            format!("anime:kitsu-{kitsu}"),
+            format!("{KITSU_ONLY_PREFIX}{kitsu}"),
         ));
     }
     None
@@ -615,11 +618,10 @@ fn cap_http_url(raw: Option<String>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::addons::{NetworkScope, normalize_addon_url};
-    use crate::transport::{HttpTransport, OutboundRequest, OutboundResponse};
+    use crate::transport::{OutboundRequest, OutboundResponse};
     use futures::future::BoxFuture;
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::sync::Mutex;
 
     #[test]
     fn feed_ids_round_trip_and_reject_urls() {
@@ -641,6 +643,29 @@ mod tests {
         assert!(!valid_catalog_key("channel:live"));
         assert!(parse_addon_catalog_feed("addoncat:x:movie:a/b").is_none());
         assert!(parse_addon_catalog_feed("trending_movies").is_none());
+    }
+
+    #[test]
+    fn feed_ids_fit_the_tv_engine_key_buffer() {
+        let addon = "a".repeat(20);
+        // `addoncat:` + 20 + `:movie:` leaves 60 bytes for the catalog id.
+        let longest = addon_catalog_feed_id(&addon, "movie", &"c".repeat(60)).unwrap();
+        assert_eq!(longest.len(), 96);
+        assert!(parse_addon_catalog_feed(&longest).is_some());
+        assert!(addon_catalog_feed_id(&addon, "movie", &"c".repeat(61)).is_none());
+        assert!(parse_addon_catalog_feed(&format!("{longest}c")).is_none());
+    }
+
+    #[test]
+    fn dot_segments_are_not_catalog_tokens() {
+        for dots in [".", ".."] {
+            assert!(addon_catalog_feed_id("demo", "movie", dots).is_none());
+            assert!(addon_catalog_feed_id("demo", dots, "top").is_none());
+            assert!(parse_addon_catalog_feed(&format!("addoncat:demo:movie:{dots}")).is_none());
+            assert!(parse_addon_catalog_feed(&format!("addoncat:demo:{dots}:top")).is_none());
+            assert!(!valid_catalog_key(&format!("movie:{dots}")));
+        }
+        assert!(addon_catalog_feed_id("demo", "movie", "top.2024").is_some());
     }
 
     #[test]
@@ -734,6 +759,12 @@ mod tests {
                     name: "Top Series".into(),
                     supports_skip: true,
                 },
+                CatalogDescriptor {
+                    type_: "movie".into(),
+                    id: "c".repeat(MAX_FEED_ID_BYTES),
+                    name: "Too Long".into(),
+                    supports_skip: true,
+                },
             ],
         };
         let cats = discovery_categories_for(&addon, &caps);
@@ -743,6 +774,11 @@ mod tests {
         assert_eq!(cats[1].section, "tv");
         assert!(cats[0].label.contains("Top Movies"));
         assert!(!format!("{cats:?}").contains("strem.io"));
+        let offered: Vec<_> = catalog_choices_for(&addon, &caps)
+            .into_iter()
+            .map(|choice| choice.key)
+            .collect();
+        assert_eq!(offered, ["movie:top", "series:top"]);
     }
 
     struct Script {
@@ -841,7 +877,6 @@ mod tests {
 
     #[tokio::test]
     async fn plugin_host_exposes_catalog_shelves_and_never_leaks_urls() {
-        use crate::transport::{HttpTransport, OutboundRequest, OutboundResponse};
         use crate::{AddonSecret, PluginHost, SecretConfig};
 
         #[derive(Clone)]
@@ -1028,9 +1063,7 @@ mod tests {
             ..catalog_only.clone()
         };
         assert!(catalog_enabled(None, &catalog_only, &movie("top")));
-        if combined.stream.is_some() {
-            assert!(!catalog_enabled(None, &combined, &movie("top")));
-        }
+        assert!(!catalog_enabled(None, &combined, &movie("top")));
         let picked = vec!["movie:top".to_string()];
         assert!(catalog_enabled(Some(&picked), &combined, &movie("top")));
         assert!(!catalog_enabled(Some(&[]), &catalog_only, &movie("top")));

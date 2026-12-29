@@ -451,8 +451,14 @@ pub const MAX_ADDON_CATALOG_SELECTION: usize = MAX_CATALOGS;
 /// Longest catalog type / id / name token.
 const MAX_CATALOG_TOKEN_BYTES: usize = 64;
 
-fn valid_catalog_token(token: &str) -> bool {
+/// Catalog types and ids become URL path segments, so `.` and `..` are refused.
+fn is_dot_segment(token: &str) -> bool {
+    matches!(token, "." | "..")
+}
+
+pub(crate) fn valid_catalog_token(token: &str) -> bool {
     (1..=MAX_CATALOG_TOKEN_BYTES).contains(&token.len())
+        && !is_dot_segment(token)
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -462,6 +468,7 @@ fn valid_catalog_token(token: &str) -> bool {
 /// ids such as 'mdblist:12345').
 pub(crate) fn valid_catalog_id(token: &str) -> bool {
     (1..=MAX_CATALOG_TOKEN_BYTES).contains(&token.len())
+        && !is_dot_segment(token)
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
