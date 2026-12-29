@@ -5276,6 +5276,9 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
       calc(env(safe-area-inset-left, 0px) + 24px);
   }
 
+  html {
+    scrollbar-gutter: stable;
+  }
   /* Browse expands into a calm editorial gallery wall. */
   .app[data-mode="browse"] {
     max-width: 1200px;
@@ -5568,8 +5571,9 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     min-height: 40px;
     border-radius: 999px;
   }
+  /* Same outer width as Browse keeps the page and room pill in place between tabs. */
   .app[data-mode="remote"]:not([data-here="true"]) {
-    max-width: 920px;
+    max-width: 1200px;
     --dpad: 248px;
     display: grid;
     grid-template-columns: minmax(0, 1.18fr) minmax(300px, 340px);
@@ -5604,6 +5608,16 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .app[data-mode="remote"]:not([data-here="true"]) .nav-deck {
     flex: 0 0 248px;
     height: 248px;
+  }
+  /* On the remote grid the empty refresh indicator shares the header row.
+     Remove the extra flex gap on Browse so the header stays at the same height. */
+  .app[data-mode="browse"]:not([data-here="true"]) > .ptr-indicator + .top {
+    margin-top: -12px;
+  }
+}
+@media (min-width: 900px) and (min-height: 540px) and (max-height: 740px) {
+  .app[data-mode="browse"]:not([data-here="true"]) > .ptr-indicator + .top {
+    margin-top: -8px;
   }
 }
 

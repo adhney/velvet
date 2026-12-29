@@ -11658,3 +11658,41 @@ test("TV typography and placement parity: static TV font cuts, zero faux-bold we
   const rowIdx = html.indexOf('class="watch-fs-row"');
   assert.ok(timesIdx > 0 && timesIdx < scrubIdx && scrubIdx < rowIdx, "OSD order: times -> scrub -> controls");
 });
+
+test("desktop Remote and Browse keep the same horizontal layout across tabs", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const normalize = value => value.replace(/\s+/g, " ").trim();
+  const rules = [];
+  const stack = [];
+  let start = 0;
+  for (let i = 0; i < css.length; i++) {
+    if (css[i] === "{") {
+      stack.push(normalize(css.slice(start, i)));
+      start = i + 1;
+    } else if (css[i] === "}") {
+      const selector = stack.pop();
+      const body = normalize(css.slice(start, i));
+      if (body && !selector.startsWith("@")) rules.push({ selector, body, media: stack.join(" ") });
+      start = i + 1;
+    }
+  }
+  const value = (selector, property) => {
+    let result;
+    for (const rule of rules) {
+      if (!rule.selector.split(",").map(s => s.trim()).includes(selector)) continue;
+      if (!["", "@media (min-width: 768px) and (min-height: 540px)", "@media (min-width: 900px) and (min-height: 540px)"].includes(rule.media)) continue;
+      for (const declaration of rule.body.split(";")) {
+        const colon = declaration.indexOf(":");
+        if (colon > 0 && declaration.slice(0, colon).trim() === property) result = declaration.slice(colon + 1).trim();
+      }
+    }
+    return result;
+  };
+  const remote = '.app[data-mode="remote"]:not([data-here="true"])';
+  const browse = '.app[data-mode="browse"]';
+  assert.equal(value(remote, "max-width"), "1200px");
+  assert.equal(value(remote, "max-width"), value(browse, "max-width"));
+  assert.equal(value(remote, "padding"), undefined);
+  assert.equal(value(browse, "padding"), undefined);
+  assert.equal(value("html", "scrollbar-gutter"), "stable");
+});
