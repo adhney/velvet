@@ -4959,6 +4959,8 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     row-gap: 4px;
   }
   .app[data-here="true"] .watch-head { grid-column: 1 / -1; }
+  /* The seek ruler sits between the head and the scrubber; span the deck like they do. */
+  .app[data-here="true"] .watch-body > .seek-ruler-band { grid-column: 1 / -1; }
   .app[data-here="true"] .watch .scrub { grid-column: 1 / -1; margin-top: 2px; height: 34px; }
   .app[data-here="true"] .watch .times { grid-column: 1 / -1; margin-bottom: 6px; }
   .app[data-here="true"] .watch-transport { grid-column: 2; grid-row: 4; margin-top: 0; gap: 14px; }
@@ -5003,6 +5005,8 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   }
   .app[data-here="true"] .watch-send {
     width: auto;
+    min-width: 0;
+    max-width: 100%;
     min-height: 40px;
     padding: 6px 12px;
     margin-top: 0;
@@ -5165,6 +5169,16 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .app .link-state {
     max-width: max(0px, calc((100% - 392px) / 2 - 102px));
   }
+  /* The centred capsule owns the middle of the header row, and the room and audience pill
+     does not fit beside it on either side. Give the pill its own row under the wordmark. */
+  .top:has(.room-bar:not([hidden])) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .top:has(.room-bar:not([hidden])) .link-state[data-state="live"] { grid-column: 2; grid-row: 1; justify-self: start; margin-left: 0; }
+  .top:has(.room-bar:not([hidden])) .top-actions { grid-column: 3; grid-row: 1; }
+  .top:has(.room-bar:not([hidden])) .room-row { grid-column: 1 / -1; grid-row: 2; justify-self: start; }
   .modebar {
     top: calc(env(safe-area-inset-top, 0px) + 14px);
     bottom: auto;
@@ -5196,7 +5210,10 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     row-gap: 14px;
     align-content: start;
   }
-  .app[data-mode="remote"]:not([data-here="true"]) .top { grid-column: 1 / -1; }
+  /* The pull-to-refresh indicator is the first grid child; pin it with the header so it
+     does not take the header's cell and push the header and now-playing down a row. */
+  .app[data-mode="remote"]:not([data-here="true"]) > .ptr-indicator { grid-column: 1 / -1; grid-row: 1; }
+  .app[data-mode="remote"]:not([data-here="true"]) .top { grid-column: 1 / -1; grid-row: 1; }
   .app[data-mode="remote"]:not([data-here="true"]) .setup-banner,
   .app[data-mode="remote"]:not([data-here="true"]) .devices,
   .app[data-mode="remote"]:not([data-here="true"]) .now { grid-column: 1; }
@@ -5207,6 +5224,13 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     margin-top: 0;
     justify-content: flex-start;
     align-self: start;
+  }
+  /* The Watch Here confirmation pane lives inside .now while the app is still in remote
+     mode; keep it out of the remote grid's left column and centre it. */
+  .app[data-mode="remote"]:not([data-here="true"]):has(#watch-ready:not([hidden])) .now {
+    grid-column: 1 / -1;
+    width: min(100%, 520px);
+    justify-self: center;
   }
   .app[data-mode="remote"]:not([data-here="true"]) .nav-deck {
     flex: 0 0 248px;

@@ -11554,3 +11554,13 @@ test("Original timing is remembered for the subtitle through Off and a new lease
   assert.equal(windows.at(-1), "lease-2");
   assert.equal(cues[0].text, "lease-2");
 });
+
+test("desktop layout: the header keeps the room pill clear of the centred capsule, the remote grid keeps its header row, and the seek ruler spans the Watch Here deck", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(css, /\.top:has\(\.room-bar:not\(\[hidden\]\)\) \.room-row \{ grid-column: 1 \/ -1; grid-row: 2; justify-self: start; \}/);
+  assert.match(css, /\.app\[data-mode="remote"\]:not\(\[data-here="true"\]\) > \.ptr-indicator \{ grid-column: 1 \/ -1; grid-row: 1; \}/);
+  assert.match(css, /\.app\[data-here="true"\] \.watch-body > \.seek-ruler-band \{ grid-column: 1 \/ -1; \}/);
+  assert.match(css, /:has\(#watch-ready:not\(\[hidden\]\)\) \.now \{\s*grid-column: 1 \/ -1;/);
+  const js = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
+  assert.doesNotMatch(js, /\$\(`\$\{type\}-rail`\)\.hidden = true;/, "reset must tolerate rails the page no longer has");
+});
