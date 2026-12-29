@@ -3448,7 +3448,10 @@ impl BrainState {
         {
             Ok(cached) => Some(cached),
             Err(err) => {
-                tracing::debug!(variant = variant.as_str(), url, error = %err, "artwork prewarm failed");
+                // A custom addon's artwork URL can carry its keys: name only the host.
+                let url = reqwest::Url::parse(url).ok();
+                let host = url.as_ref().and_then(|url| url.host_str());
+                tracing::debug!(variant = variant.as_str(), host, error = %err, "artwork prewarm failed");
                 None
             }
         }

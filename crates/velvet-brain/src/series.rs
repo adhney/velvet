@@ -428,9 +428,10 @@ pub(crate) fn addon_feed_page_prefix(addon_id: &str) -> String {
 }
 
 /// Paginated Stremio addon catalog feed; `None` when no configured addon
-/// serves it. Upstream failures degrade to an empty page so built-in shelves
-/// stay healthy. Pages are cached like other feeds, so repeat visits skip the
-/// addon and a warm page survives a brief upstream failure.
+/// serves it. Pages are cached like other feeds: a repeat visit skips the
+/// addon, a stale page is served while it refreshes in the background, and a
+/// warm page survives a failing addon. With nothing cached, a failing addon
+/// gives an empty page so built-in shelves stay healthy.
 pub(crate) async fn fetch_addon_catalog_feed_page(
     state: &Arc<BrainState>,
     feed: &str,
@@ -443,42 +444,17 @@ pub(crate) async fn fetch_addon_catalog_feed_page(
     // The source tag keeps a page fetched from the addon's previous URL, even
     // one still in flight during the change, from being served for the new one.
     let cache_key = format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{}:{page}", shelf.source);
-    let cached = cached_feed_page(state, &cache_key).await;
-    let fresh = cached.as_ref().is_some_and(|(_, updated_at)| {
-        velvet_db::is_fresh(*updated_at, chrono::Utc::now(), feed_page_ttl_secs(feed))
-    });
-    let page_data = if let (true, Some((page_data, _))) = (fresh, cached.as_ref()) {
-        page_data.clone()
-    } else {
-        let Some(fetched) = state.plugins.fetch_addon_catalog_feed(feed, page).await else {
-            return Ok(None);
-        };
-        if fetched.items.is_empty()
-            && let Some((page_data, _)) = cached.as_ref()
-        {
-            // Keep the warm page through an upstream blip or an empty answer.
-            page_data.clone()
-        } else {
-            let mut items = fetched.items;
-            resolve_kitsu_only_items(state, &mut items).await;
-            let observed_at = chrono::Utc::now();
-            finish_feed_page(
-                state,
-                feed,
-                false,
-                &cache_key,
-                fetched.has_more,
-                items,
-                observed_at,
-            )
-            .await?
+    let page_data = match cached_feed_page(state, &cache_key).await {
+        Some((page_data, updated_at)) => {
+            if !velvet_db::is_fresh(updated_at, chrono::Utc::now(), feed_page_ttl_secs(feed)) {
+                spawn_addon_feed_refresh(state, feed, page, cache_key, shelf.clone());
+            }
+            page_data
         }
+        None => build_addon_feed_page(state, feed, page, &cache_key, &shelf).await?,
     };
     let mut items = page_data.items.clone();
-    crate::wrestling::retain_visible(&mut items, state.wrestling_enabled());
-    if let Err(err) = state.db.attach_latest_progress(&mut items).await {
-        tracing::debug!(feed, error = %err, "batched feed progress failed");
-    }
+    overlay_feed_items(state, feed, &shelf.section, &mut items).await;
     Ok(Some(FeedPageResponse {
         feed: feed.into(),
         title: shelf.title,
@@ -487,6 +463,132 @@ pub(crate) async fn fetch_addon_catalog_feed_page(
         has_more: page_data.has_more,
         items,
     }))
+}
+
+/// Read one addon catalog page and cache it. An empty answer is not cached, so
+/// it never replaces a warm page.
+async fn build_addon_feed_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+    cache_key: &str,
+    shelf: &velvet_plugins::AddonCatalogFeed,
+) -> Result<Arc<CachedFeedPage>> {
+    let fetched = state.plugins.fetch_addon_catalog_feed(shelf, page).await;
+    let observed_at = chrono::Utc::now();
+    let mut items = dedupe_by_id(fetched.items);
+    resolve_kitsu_only_items(state, &mut items).await;
+    proxy_addon_artwork(state, &mut items).await;
+    finish_feed_page(
+        state,
+        feed,
+        false,
+        cache_key,
+        fetched.has_more,
+        items,
+        observed_at,
+    )
+    .await
+}
+
+/// Refresh a stale addon catalog page off the request path (one per key).
+fn spawn_addon_feed_refresh(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+    cache_key: String,
+    shelf: velvet_plugins::AddonCatalogFeed,
+) {
+    let Some(job_guard) = state.try_begin_job(&cache_key) else {
+        return;
+    };
+    let state = state.clone();
+    let feed = feed.to_string();
+    tokio::spawn(async move {
+        let _job_guard = job_guard;
+        if let Err(err) = build_addon_feed_page(&state, &feed, page, &cache_key, &shelf).await {
+            tracing::debug!(feed, page, error = %err, "background addon feed refresh failed");
+        }
+    });
+}
+
+/// Addon artwork URLs can carry the addon's own keys, so clients only ever get
+/// Brain artwork paths. Artwork the Brain can't fetch is left out, and a title
+/// that already has stored artwork keeps it.
+async fn proxy_addon_artwork(state: &BrainState, items: &mut [MediaItem]) {
+    let shared: Vec<&str> = items
+        .iter()
+        .filter(|item| item.ids.tmdb.is_some() || item.work_id.is_some())
+        .map(|item| item.id.as_str())
+        .collect();
+    let mut stored = state
+        .db
+        .get_catalog_items(&shared)
+        .await
+        .unwrap_or_default();
+    let mut sources = Vec::new();
+    for item in items {
+        let mut kept = stored.remove(&item.id);
+        if let Some(kept) = &mut kept {
+            state.strip_dead_artwork_paths(kept).await;
+        }
+        let has = |field: fn(&MediaItem) -> &Option<String>| {
+            kept.as_ref().is_some_and(|kept| field(kept).is_some())
+        };
+        for (variant, kept, field) in [
+            (
+                ArtworkVariant::Poster,
+                has(|item| &item.poster_path),
+                &mut item.poster_path,
+            ),
+            (
+                ArtworkVariant::Landscape,
+                has(|item| &item.landscape_path),
+                &mut item.landscape_path,
+            ),
+            (
+                ArtworkVariant::Backdrop,
+                has(|item| &item.backdrop_path),
+                &mut item.backdrop_path,
+            ),
+            (
+                ArtworkVariant::Clearlogo,
+                has(|item| &item.clearlogo_path),
+                &mut item.clearlogo_path,
+            ),
+        ] {
+            *field = field
+                .take()
+                .filter(|_| !kept)
+                .and_then(|url| state.deferred_artwork_record(variant, &url))
+                .map(|(path, source)| {
+                    sources.push(source);
+                    path
+                });
+        }
+    }
+    state.persist_artwork_sources(&sources).await;
+}
+
+/// Per-viewer and live state for a feed page, attached on every read and never
+/// cached with it.
+async fn overlay_feed_items(
+    state: &Arc<BrainState>,
+    feed: &str,
+    section: &str,
+    items: &mut Vec<MediaItem>,
+) {
+    crate::wrestling::retain_visible(items, state.wrestling_enabled());
+    // Progress is per-user state: never cached, attached in one batched query.
+    if let Err(err) = state.db.attach_latest_progress(items).await {
+        tracing::debug!(feed, error = %err, "batched feed progress failed");
+    }
+    if section == "anime" {
+        // Ratings are a read-path overlay (never cached): linked cards get
+        // their AniList score, pending ones warm a forward link.
+        crate::anime_enrich::refresh_crosswalk_ratings(state, items, Some(state)).await;
+        crate::anime_enrich::clear_uncovered_legacy_work_ids(state, items).await;
+    }
 }
 
 pub async fn fetch_feed_page(
@@ -560,17 +662,7 @@ pub async fn fetch_feed_page(
         }
     };
 
-    crate::wrestling::retain_visible(&mut items, state.wrestling_enabled());
-    // Progress is per-user state: never cached, attached in one batched query.
-    if let Err(err) = state.db.attach_latest_progress(&mut items).await {
-        tracing::debug!(feed, error = %err, "batched feed progress failed");
-    }
-    if section == "anime" {
-        // Ratings are a read-path overlay (never cached): linked cards get
-        // their AniList score, pending ones warm a forward link.
-        crate::anime_enrich::refresh_crosswalk_ratings(state, &mut items, Some(state)).await;
-        crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
-    }
+    overlay_feed_items(state, feed, &section, &mut items).await;
 
     Ok(FeedPageResponse {
         feed: feed.into(),

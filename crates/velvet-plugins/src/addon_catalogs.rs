@@ -34,21 +34,16 @@ const MAX_METAS: usize = crate::MAX_GUEST_LIST_ITEMS;
 const MAX_FEED_ID_BYTES: usize = 96;
 
 /// What a feed id resolves to: how its shelf is listed and where it reads from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AddonCatalogFeed {
     pub title: String,
     /// Velvet discovery section: `movies`, `tv`, or `anime`.
     pub section: String,
     /// Opaque tag of the addon URL, so cached pages of another URL never match.
     pub source: String,
-}
-
-/// One resolved catalog shelf: the addon that serves it and the descriptor
-/// from that addon's manifest.
-#[derive(Debug, Clone)]
-pub struct ResolvedAddonCatalog {
-    pub addon: Arc<StremioAddon>,
-    pub catalog: CatalogDescriptor,
+    pub(crate) addon: Arc<StremioAddon>,
+    /// `None` while the addon's manifest can't be read.
+    pub(crate) catalog: Option<CatalogDescriptor>,
 }
 
 /// True when `feed` uses the addon-catalog feed namespace.
@@ -196,14 +191,13 @@ fn catalog_label(addon_name: &str, catalog_name: &str, multi: bool) -> String {
 pub struct CatalogPage {
     pub items: Vec<MediaItem>,
     pub has_more: bool,
-    /// Metas the addon returned, before mapping drops unusable ones. This is
-    /// the addon's page size, which later pages use as their `skip` step.
-    pub raw_count: u32,
 }
 
 /// Card id prefix of a Kitsu-only catalog entry.
 pub const KITSU_ONLY_PREFIX: &str = "anime:kitsu-";
 
+/// One catalog request: its cards, and how many metas the addon returned
+/// before mapping dropped the unusable ones.
 async fn fetch_raw_page(
     transport: &dyn HttpTransport,
     addon: &StremioAddon,
@@ -247,11 +241,10 @@ pub async fn fetch_catalog_page(
         if page > 1 {
             return Ok(CatalogPage::default());
         }
-        let (items, raw_count) = fetch_raw_page(transport, addon, catalog, None).await?;
+        let (items, _) = fetch_raw_page(transport, addon, catalog, None).await?;
         return Ok(CatalogPage {
             items,
             has_more: false,
-            raw_count,
         });
     }
     let (first, step) = fetch_raw_page(transport, addon, catalog, None).await?;
@@ -259,7 +252,6 @@ pub async fn fetch_catalog_page(
         return Ok(CatalogPage {
             items: first,
             has_more: step > 0,
-            raw_count: step,
         });
     }
     if step == 0 {
@@ -272,7 +264,6 @@ pub async fn fetch_catalog_page(
     Ok(CatalogPage {
         has_more: raw_count >= step && raw_count > 0 && !repeated,
         items,
-        raw_count,
     })
 }
 
@@ -969,8 +960,8 @@ mod tests {
         assert!(!cats_json.contains("SECRET_PATH"));
         assert!(!cats_json.contains("catalog.example.com/SECRET"));
 
-        let feed = &cats[0].id;
-        let items = host.fetch_addon_catalog_feed(feed, 1).await.unwrap().items;
+        let shelf = host.addon_catalog_feed(&cats[0].id).await.unwrap();
+        let items = host.fetch_addon_catalog_feed(&shelf, 1).await.items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "movie:tt0111161");
         assert_eq!(items[0].ids.imdb.as_deref(), Some("tt0111161"));
@@ -978,7 +969,7 @@ mod tests {
         assert!(!items_json.contains("SECRET_PATH"));
 
         for unknown in ["addoncat:missing:movie:top", "trending_movies"] {
-            assert!(host.fetch_addon_catalog_feed(unknown, 1).await.is_none());
+            assert!(host.addon_catalog_feed(unknown).await.is_none());
         }
     }
 

@@ -1842,7 +1842,25 @@ mod tests {
             }))
         };
         let catalog = async |AxumPath((title, _)): AxumPath<(String, String)>| {
-            Json(json!({"metas": [{"id": "tt0000001", "type": "movie", "name": title}]}))
+            let movie = json!({
+                "id": "tt0000001",
+                "type": "movie",
+                "name": title,
+                "poster": "https://art.example.com/ADDONKEY/poster.jpg",
+                "background": "http://192.168.1.20/ADDONKEY/background.jpg"
+            });
+            Json(json!({"metas": [
+                movie.clone(),
+                movie,
+                {
+                    "id": "kitsu:1",
+                    "type": "anime",
+                    "name": "Known",
+                    "poster": "https://art.example.com/ADDONKEY/known.jpg",
+                    "logo": "https://art.example.com/ADDONKEY/logo.png"
+                },
+                {"id": "kitsu:2", "type": "anime", "name": "Unknown"}
+            ]}))
         };
         let counted = hits.clone();
         let addon = Router::new()
@@ -2049,5 +2067,164 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("the old addon's cached page was kept");
+    }
+
+    #[tokio::test]
+    async fn addon_catalog_cards_are_resolved_unique_and_never_show_addon_artwork_urls() {
+        let (addon, _) = catalog_addon().await;
+        let secrets = catalog_addon_secrets(format!("{addon}/title/manifest.json"));
+        let (base, state, dir) = test_server(vec![], secrets).await;
+        wait_for_addon_shelves(&state).await;
+        let work = velvet_proto::WorkRecord::new(
+            velvet_proto::EntityKind::Series,
+            velvet_proto::WorkDomain::Anime,
+            "Known",
+        );
+        let work_id = state.db.create_work(&work).await.unwrap();
+        state
+            .db
+            .upsert_alias(&velvet_proto::EntityAlias::new(
+                "kitsu", "anime", "1", work_id,
+            ))
+            .await
+            .unwrap();
+
+        // Velvet already has a poster for the anime, but no logo.
+        let (own_poster, source) = state
+            .deferred_artwork_record(
+                velvet_artwork::ArtworkVariant::Poster,
+                "https://art.example.com/own.jpg",
+            )
+            .unwrap();
+        state.persist_artwork_sources(&[source]).await;
+        let id = format!("work:{work_id}");
+        let mut own = crate::connections::bare_item(id, MediaKind::Anime, "Known".into());
+        own.poster_path = Some(own_poster.clone());
+        state.db.upsert_catalog_items(&[own]).await.unwrap();
+
+        let feed = format!("{base}/api/v1/feed/addoncat:shelves:movie:movies");
+        for read in ["fresh", "cached"] {
+            let body = reqwest::get(&feed).await.unwrap().text().await.unwrap();
+            assert!(!body.contains("ADDONKEY"), "{read}: {body}");
+            let page: FeedPageResponse = serde_json::from_str(&body).unwrap();
+            let ids: Vec<_> = page.items.iter().map(|item| item.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                ["movie:tt0000001", &format!("work:{work_id}")],
+                "{read}"
+            );
+            let poster = page.items[0].poster_path.as_deref().unwrap();
+            assert!(poster.starts_with("/api/v1/artwork/"), "{read}: {poster}");
+            assert_eq!(page.items[0].backdrop_path, None, "{read}");
+            let known = &page.items[1];
+            assert_eq!(known.poster_path.as_ref(), Some(&own_poster), "{read}");
+            let logo = known.clearlogo_path.as_deref().unwrap();
+            assert!(logo.starts_with("/api/v1/artwork/"), "{read}: {logo}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_offline_addon_keeps_its_warm_catalog_pages() {
+        let (addon, _) = catalog_addon().await;
+        let secrets = catalog_addon_secrets(format!("{addon}/title/manifest.json"));
+        let (base, state, dir) = test_server(vec![], secrets).await;
+        wait_for_addon_shelves(&state).await;
+        let feed = format!("{base}/api/v1/feed/addoncat:shelves:movie:movies");
+        assert_eq!(reqwest::get(&feed).await.unwrap().status(), StatusCode::OK);
+        let prefix = crate::series::addon_feed_page_prefix("shelves");
+        let rows = state.db.kv_scan_prefix(&prefix).await.unwrap();
+        let [(key, raw)] = rows.as_slice() else {
+            panic!("one cached page: {rows:?}");
+        };
+
+        // The Brain restarts while the addon is down: its manifest is unknown.
+        let offline = catalog_addon_secrets("http://127.0.0.1:1/title/manifest.json".into());
+        let (base, state, offline_dir) = test_server(vec![], offline).await;
+        let source = state
+            .plugins
+            .addon_catalog_feed("addoncat:shelves:movie:movies")
+            .await
+            .unwrap()
+            .source;
+        let (_, tail) = key.rsplit_once(':').unwrap();
+        let key = format!("{prefix}movie:movies:{source}:{tail}");
+        let read = async |feed: &str| {
+            let resp = reqwest::get(format!("{base}/api/v1/feed/{feed}"))
+                .await
+                .unwrap();
+            let status = resp.status();
+            (status, resp.json::<FeedPageResponse>().await.ok())
+        };
+        let (status, page) = read("addoncat:shelves:movie:movies").await;
+        assert_eq!(status, StatusCode::OK, "a configured shelf is not unknown");
+        assert!(page.unwrap().items.is_empty(), "nothing cached yet");
+
+        // A page past its lifetime is served as it is; the failed refresh keeps it.
+        let page = serde_json::from_str(raw).unwrap();
+        let long_ago = chrono::Utc::now() - chrono::Duration::days(30);
+        state.db.kv_set(&key, raw).await.unwrap();
+        state.remember_feed_page(&key, Arc::new(page), long_ago);
+        for _ in 0..2 {
+            let (status, page) = read("addoncat:shelves:movie:movies").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page.unwrap().items[0].title, "title");
+            while state.try_begin_job(&key).is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        assert_eq!(state.db.kv_get(&key).await.unwrap().as_ref(), Some(raw));
+
+        for unknown in [
+            "addoncat:gone:movie:movies",
+            "addoncat:shelves:movie:unpicked",
+        ] {
+            let (status, _) = read(unknown).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{unknown}");
+        }
+
+        for dir in [dir, offline_dir] {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_catalog_page_is_served_while_it_refreshes() {
+        let (addon, hits) = catalog_addon().await;
+        let secrets = catalog_addon_secrets(format!("{addon}/title/manifest.json"));
+        let (base, state, dir) = test_server(vec![], secrets).await;
+        wait_for_addon_shelves(&state).await;
+        let titles = async || -> Vec<String> {
+            let page: FeedPageResponse =
+                reqwest::get(format!("{base}/api/v1/feed/addoncat:shelves:movie:movies"))
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+            page.items.into_iter().map(|item| item.title).collect()
+        };
+        assert_eq!(titles().await, ["title"]);
+        let prefix = crate::series::addon_feed_page_prefix("shelves");
+        let rows = state.db.kv_scan_prefix(&prefix).await.unwrap();
+        let (key, raw) = &rows[0];
+        let stale =
+            serde_json::from_str(&raw.replace("\"title\":\"title\"", "\"title\":\"stale\""))
+                .unwrap();
+        let long_ago = chrono::Utc::now() - chrono::Duration::days(30);
+        state.remember_feed_page(key, Arc::new(stale), long_ago);
+
+        let before = hits.load(Ordering::SeqCst);
+        assert_eq!(titles().await, ["stale"], "the stale page answers at once");
+        for _ in 0..250 {
+            if titles().await == ["title"] {
+                assert_eq!(hits.load(Ordering::SeqCst), before + 1, "one refresh");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the stale page was never refreshed");
     }
 }

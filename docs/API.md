@@ -623,7 +623,8 @@ library, media server or Stremio addon is enabled, a catalog with categories is 
 
 `addoncat:<addon_id>:<type>:<catalog_id>` feeds list one catalog of a Stremio addon, in the addon's order. The ID is at
 most 96 bytes; longer ones are never offered. A viewer who may not use external sources gets an empty page, and the
-addon is not contacted. Replies are `Cache-Control: private, no-store`.
+addon is not contacted. An addon that doesn't answer gives the last cached page, or an empty one. Artwork is always a
+Brain path, never the addon's own URL. Replies are `Cache-Control: private, no-store`.
 
 - **Auth:** Household.
 - **Query:**

@@ -2904,57 +2904,11 @@ impl PluginHost {
     }
 
     /// The shelf behind an addon-catalog feed id, when it maps to a currently
-    /// configured addon catalog.
+    /// configured addon catalog. While the addon's manifest can't be read, any
+    /// catalog its saved choice allows counts, so cached pages keep working.
     pub async fn addon_catalog_feed(&self, feed: &str) -> Option<AddonCatalogFeed> {
-        let (resolved, caps) = self.resolve_addon_catalog(feed).await?;
-        let shelf = addon_catalogs::discovery_categories_for(&resolved.addon, &caps)
-            .into_iter()
-            .find(|c| c.id == feed)?;
-        Some(AddonCatalogFeed {
-            title: shelf.label,
-            section: shelf.section,
-            source: resolved.addon.url.fingerprint(),
-        })
-    }
-
-    /// Fetch one page of a Stremio addon catalog feed.
-    ///
-    /// Returns `None` when `feed` does not map to a currently configured addon
-    /// catalog. Upstream failures degrade to an empty page so one flaky
-    /// catalog never blanks discovery.
-    pub async fn fetch_addon_catalog_feed(&self, feed: &str, page: u32) -> Option<CatalogPage> {
-        let (resolved, _) = self.resolve_addon_catalog(feed).await?;
-        let transport = self.inner.addon_transports.for_scope(resolved.addon.scope);
-        match addon_catalogs::fetch_catalog_page(
-            transport.as_ref(),
-            &resolved.addon,
-            &resolved.catalog,
-            page,
-        )
-        .await
-        {
-            Ok(page) => Some(page),
-            Err(err) => {
-                tracing::debug!(
-                    addon = %resolved.addon.id,
-                    catalog = %resolved.catalog.id,
-                    error = %err,
-                    "addon catalog fetch failed"
-                );
-                Some(CatalogPage::default())
-            }
-        }
-    }
-
-    /// The configured, enabled catalog a feed id names, with its addon's caps.
-    async fn resolve_addon_catalog(
-        &self,
-        feed: &str,
-    ) -> Option<(
-        addon_catalogs::ResolvedAddonCatalog,
-        Arc<addon_caps::ManifestCaps>,
-    )> {
         let (addon_id, type_, catalog_id) = addon_catalogs::parse_addon_catalog_feed(feed)?;
+        let section = addon_catalogs::section_for_catalog_type(type_)?;
         let addon = self
             .inner
             .routes()
@@ -2969,17 +2923,60 @@ impl PluginHost {
             &transport,
             addon_caps::Cold::Wait(addon_caps::cold_wait(addon.timeout)),
         )
-        .await?;
+        .await;
+        let source = addon.url.fingerprint();
+        let Some(caps) = caps else {
+            let key = addon_catalogs::catalog_key(type_, catalog_id);
+            if addon.catalogs.as_ref().is_some_and(|c| !c.contains(&key)) {
+                return None;
+            }
+            return Some(AddonCatalogFeed {
+                title: addon.name.clone(),
+                section: section.into(),
+                source,
+                addon,
+                catalog: None,
+            });
+        };
+        let shelf = addon_catalogs::discovery_categories_for(&addon, &caps)
+            .into_iter()
+            .find(|c| c.id == feed)?;
         let catalog = caps
             .catalogs
             .iter()
             .find(|c| c.type_ == type_ && c.id == catalog_id)
-            .filter(|c| addon_catalogs::catalog_enabled(addon.catalogs.as_deref(), &caps, c))
-            .cloned()?;
-        Some((
-            addon_catalogs::ResolvedAddonCatalog { addon, catalog },
-            caps,
-        ))
+            .cloned();
+        Some(AddonCatalogFeed {
+            title: shelf.label,
+            section: shelf.section,
+            source,
+            addon,
+            catalog,
+        })
+    }
+
+    /// Fetch one page of a Stremio addon catalog feed. Upstream failures
+    /// degrade to an empty page so one flaky catalog never blanks discovery.
+    pub async fn fetch_addon_catalog_feed(
+        &self,
+        shelf: &AddonCatalogFeed,
+        page: u32,
+    ) -> CatalogPage {
+        let Some(catalog) = &shelf.catalog else {
+            return CatalogPage::default();
+        };
+        let transport = self.inner.addon_transports.for_scope(shelf.addon.scope);
+        addon_catalogs::fetch_catalog_page(transport.as_ref(), &shelf.addon, catalog, page)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::debug!(
+                    addon = %shelf.addon.id,
+                    catalog = %catalog.id,
+                    error = %err,
+                    "addon catalog fetch failed"
+                );
+                CatalogPage::default()
+            })
     }
 
     /// Catalog shelves each configured addon advertises, with whether each is
