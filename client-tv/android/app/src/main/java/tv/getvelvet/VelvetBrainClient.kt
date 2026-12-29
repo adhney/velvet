@@ -181,6 +181,9 @@ class VelvetBrainClient(
 
         fun onRadar(json: String) {}
 
+        /** Effective Dolby Vision policy from Brain (`null` resets to local hardware base). */
+        fun onEffectiveDolbyVision(supported: Boolean?) {}
+
         fun onRemoteCommand(command: RemoteCommand)
 
         /** The socket just (re)connected, so the brain needs this TV's current state. */
@@ -286,6 +289,7 @@ class VelvetBrainClient(
     private var selectingProfile = false
     private var refreshAfterSelect = false
     private var audience: RemoteCommand.DeviceAudience? = null
+    private var lastEffectiveDolbyVision: Boolean? = null
     private var policy: ViewerPolicy? = null
     internal val pendingRoomPlay = PendingRoomPlay()
     private var radarRequest = 0L
@@ -387,6 +391,10 @@ class VelvetBrainClient(
         if (baseUrl.isNotEmpty() && baseUrl != brainUrl) {
             viewer = null
             resetProfiles = true
+            if (lastEffectiveDolbyVision != null) {
+                lastEffectiveDolbyVision = null
+                listener.onEffectiveDolbyVision(null)
+            }
         }
         baseUrl = brainUrl
         synchronized(trustLock) {
@@ -524,7 +532,16 @@ class VelvetBrainClient(
             return
         }
         controlPost("/api/v1/devices/register", profile.toJson(), token, publish = false) { result ->
-            result.onSuccess {
+            result.onSuccess { body ->
+                // HTTP /register may return a stale online base while a previous socket lingers on
+                // Brain (lib.rs short-circuit), so only narrow true -> false here; device_list
+                // widens false -> true once this TV's socket is registered (RegistrationWatch).
+                val effectiveDv = runCatching {
+                    DeviceProfiles.parseEffectiveDolbyVision(JSONObject(body), profile.deviceId)
+                }.getOrNull()
+                if (effectiveDv == false) {
+                    applyEffectiveDolbyVision(false)
+                }
                 bearer = token
                 enrollment = null
                 revokeRepin()
@@ -1033,6 +1050,12 @@ class VelvetBrainClient(
         controlPost("/api/v1/devices/register", profile.toJson(), bearer) { result ->
             result.onFailure { Log.w(TAG, "Device registration failed: ${it.message}") }
         }
+    }
+
+    private fun applyEffectiveDolbyVision(supported: Boolean) {
+        if (lastEffectiveDolbyVision == supported) return
+        lastEffectiveDolbyVision = supported
+        listener.onEffectiveDolbyVision(supported)
     }
 
     /** Updates the active TV profile (e.g. Audio output change) and re-registers with Brain immediately. */
@@ -2079,6 +2102,7 @@ class VelvetBrainClient(
                 // Reader-thread only. Adjacent device_list and Play frames can both arrive
                 // before the main thread has even started the authoritative roster read.
                 private var announced: RemoteCommand.DeviceAudience? = null
+                private val registration = RegistrationWatch()
 
                 private fun onMain(webSocket: WebSocket, block: () -> Unit) {
                     main.post { if (expected == epoch && socket === webSocket) block() }
@@ -2098,6 +2122,10 @@ class VelvetBrainClient(
 
                 // Parsed on OkHttp's reader thread; only the dispatch hops to main.
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    RemoteCommand.parseRegisteredRoomRev(text, profile.deviceId)?.let(registration::acknowledge)
+                    RemoteCommand.parseOwnDeviceRow(text, profile.deviceId)
+                        ?.let(registration::dolbyVisionFrom)
+                        ?.let { effectiveDv -> onMain(webSocket) { applyEffectiveDolbyVision(effectiveDv) } }
                     val receivedFor = viewer
                     val command = RemoteCommand.parse(text, profile.deviceId) ?: return
                     if (command is RemoteCommand.DeviceAudience) announced = command

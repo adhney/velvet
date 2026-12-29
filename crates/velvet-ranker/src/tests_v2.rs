@@ -2164,3 +2164,115 @@ fn large_pools_keep_stable_ties_and_original_source_labels() {
         }
     }
 }
+
+#[test]
+fn dv_disabled_keeps_hybrid_hdr10_parity_and_rejects_profile_5_contradictions() {
+    let hdr10_optical = DeviceCaps {
+        supports_dolby_vision: false,
+        supports_hdr10: true,
+        audio_output: AudioOutputProfile::OpticalSpdif,
+        ..fire_tv()
+    };
+    let room = movie();
+
+    // Hybrid DV+HDR10 ties plain HDR10 at hdr_fit=5 so native optical AC-3 wins over E-AC-3,
+    // while plain HDR10+ (fit=6) outranks hybrid DV+HDR10 (fit=5) and DV-only P5 is vetoed.
+    let hybrid_ac3 = score(
+        "Film.2024.2160p.WEB-DL.DV.HDR10.HEVC.DD5.1",
+        &hdr10_optical,
+        &room,
+        &plain(),
+    );
+    let plain_hdr10_eac3 = score(
+        "Film.2024.2160p.WEB-DL.HDR10.HEVC.DDP5.1",
+        &hdr10_optical,
+        &room,
+        &plain(),
+    );
+    let plain_hdr10plus_eac3 = score(
+        "Film.2024.2160p.WEB-DL.HDR10+.HEVC.DDP5.1",
+        &hdr10_optical,
+        &room,
+        &plain(),
+    );
+    assert_eq!(hdr_fit(hybrid_ac3), 5);
+    assert_eq!(hdr_fit(plain_hdr10_eac3), 5);
+    assert_eq!(hdr_fit(plain_hdr10plus_eac3), 6);
+    assert!(
+        hybrid_ac3.key > plain_hdr10_eac3.key,
+        "when hybrid plays its HDR10 base, optical AC-3 should break the tie over E-AC-3"
+    );
+    assert!(
+        plain_hdr10plus_eac3.key > hybrid_ac3.key,
+        "plain HDR10+ (fit=6) must outrank hybrid DV+HDR10 (fit=5) when DV is off"
+    );
+
+    // Contradictory release name claiming both P5 and HDR10 must still be vetoed without DV.
+    let contradictory_p5 = score(
+        "Film.2024.2160p.WEB-DL.DV.P5.HDR10.HEVC.DD5.1",
+        &hdr10_optical,
+        &room,
+        &plain(),
+    );
+    assert_eq!(contradictory_p5.veto, VETO_DV_EL_UNSUPPORTED);
+
+    // Partial container truth carrying dv_profile=5 without hdr must not clear the DV bit.
+    let partial_p5 = with_truth(ContainerTruth {
+        dv_profile: Some(5),
+        hdr: None,
+        ..mkv_truth()
+    });
+    let partial_result = score(
+        "Film.2024.2160p.WEB-DL.HEVC.DD5.1",
+        &hdr10_optical,
+        &room,
+        &partial_p5,
+    );
+    assert_eq!(partial_result.veto, VETO_DV_EL_UNSUPPORTED);
+}
+
+#[test]
+fn verified_hdr10_base_layer_plays_without_dolby_vision_or_a_release_tag() {
+    let no_dv = DeviceCaps {
+        supports_dolby_vision: false,
+        supports_hdr10: true,
+        ..fire_tv()
+    };
+    let scored = |dv_profile, dv_bl_compat| {
+        let truth = with_truth(ContainerTruth {
+            hdr: None,
+            dv_profile: Some(dv_profile),
+            dv_bl_compat,
+            dv_has_el: dv_profile == 7,
+            ..mkv_truth()
+        });
+        score(
+            "Film.2024.2160p.WEB-DL.HEVC.DDP5.1",
+            &no_dv,
+            &movie(),
+            &truth,
+        )
+    };
+
+    for (profile, compat) in [(8, 1), (7, 6)] {
+        let s = scored(profile, Some(compat));
+        assert_eq!((s.veto, hdr_fit(s)), (0, 5), "P{profile} compat {compat}");
+        assert_eq!(Why(s.why).hdr_class(), 5, "P{profile} compat {compat}");
+    }
+    // No HDR10 base layer: Profile 5 whatever it claims, SDR/HLG bases, and unverified ones.
+    for (profile, compat) in [
+        (5, Some(0)),
+        (5, Some(1)),
+        (5, None),
+        (8, Some(2)),
+        (8, Some(4)),
+        (8, None),
+        (7, None),
+    ] {
+        assert_eq!(
+            scored(profile, compat).veto,
+            VETO_DV_EL_UNSUPPORTED,
+            "P{profile} compat {compat:?}"
+        );
+    }
+}
