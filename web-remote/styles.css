@@ -647,24 +647,27 @@ button {
   color: var(--text);
   transition-duration: 60ms;
 }
-/* One-Felt Rule: Play/Pause is a calm machined Basalt disc with Quiet Champagne lamplight rim, never dyed felt. */
+/* Play/Pause is dyed felt, cut from the same cloth as the Velvet Pad (docs/BRAND-LANGUAGE.md, 6.4). */
 .round-button.primary {
   width: 52px;
   height: 52px;
   justify-self: center;
   border-radius: 50%;
-  background: var(--control);
-  color: var(--text);
-  border: 1px solid var(--lamp-rim);
+  background-color: var(--dye-with);
+  background-image:
+    var(--felt-bevel),
+    var(--felt-wool-tile),
+    radial-gradient(125% 85% at 50% 0%, var(--dye-sheen) 0%, var(--dye-with) 48%, var(--dye-against) 100%);
+  background-size: 100% 100%, 76px 76px, 100% 100%;
+  background-repeat: no-repeat, repeat, no-repeat;
+  background-blend-mode: normal, soft-light, normal;
+  color: var(--dye-ink);
+  border: 1px solid rgb(233 218 187 / 0.32);
   box-shadow:
     inset 0 1px 0 rgb(233 218 187 / 0.2),
     0 4px 14px rgb(0 0 0 / 0.36);
 }
-.round-button.primary:active {
-  transform: scale(var(--press-sm));
-  background: color-mix(in srgb, var(--control) 84%, var(--text));
-  border-color: var(--lamp);
-}
+.round-button.primary:active { border-color: var(--lamp); }
 .round-button.primary .icon { width: 22px; height: 22px; }
 .chip-button {
   min-width: 0;
@@ -3657,7 +3660,7 @@ button {
   .sheet-head .icon-button:hover { background: var(--plate); color: var(--text); }
   .device:hover:not(:disabled), .search-open:hover, .now-next:hover { border-color: var(--control-border); background: var(--plate); }
   .device[aria-checked="true"]:hover:not(:disabled) { border-color: var(--lamp); }
-  .round-button:hover, .key:hover { background: var(--plate); color: var(--text); }
+  .round-button:not(.primary):hover, .key:hover { background: var(--plate); color: var(--text); }
   .round-button.primary:hover, .play-on-tv:hover, .pair-submit:hover:not(:disabled),
   .btn-primary:hover:not(:disabled), .setup-banner-cta:hover, .btn-play:hover { opacity: 0.92; }
   .btn-secondary:hover:not(:disabled), .btn-ghost:hover:not(:disabled),
@@ -3694,7 +3697,8 @@ button {
   .now-art { width: 38px; height: 57px; }
   .scrub { height: 28px; margin-top: 0; }
   .times { margin-bottom: 6px; }
-  .round-button, .round-button.primary { height: 44px; }
+  .round-button { height: 44px; }
+  .round-button.primary { width: 48px; height: 48px; }
   .chip-button { min-height: 44px; }
   .now-next { min-height: 44px; padding: 8px 12px; margin-top: 8px; }
   .now-next.catch-pill { min-height: 28px; padding: 0 9px; margin-top: 0; }
@@ -3727,7 +3731,8 @@ button {
 
 /* ---------- Very narrow phones: keep every target at least 44px ---------- */
 @media (max-width: 340px) {
-  .round-button, .round-button.primary { height: 44px; }
+  .round-button { height: 44px; }
+  .round-button.primary { width: 48px; height: 48px; }
   .chip-button { min-width: 44px; }
   .transport { gap: 4px; }
   .audio-segment { grid-template-columns: 1fr; }
@@ -3781,7 +3786,8 @@ button {
   .app[data-mode="remote"]:not([data-here="true"]) .times { margin-bottom: 2px; }
   .app[data-mode="remote"]:not([data-here="true"]) .now-next { margin-top: 2px; padding-block: 4px; }
   .transport { gap: 4px; }
-  .round-button, .round-button.primary { height: 44px; }
+  .round-button { height: 44px; }
+  .round-button.primary { width: 48px; height: 48px; }
   .chip-button { min-width: 44px; min-height: 44px; padding: 0 6px; }
   .app[data-mode="browse"] { display: flex; }
   .poster-grid { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); }

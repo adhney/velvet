@@ -10934,8 +10934,13 @@ test("Interface Lineage sweep: one-felt discipline, edge-to-edge pad, precision 
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
   const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
 
-  // One-Felt Rule: Play/Pause and Modebar never wear dyed felt textures.
-  assert.doesNotMatch(css, /\.round-button\.primary\s*\{[^}]*--felt-wool-tile/s, "Play/Pause disc must stay Basalt + Champagne, never felt");
+  // Play/Pause wears the same dyed felt as the Velvet Pad (BRAND-LANGUAGE.md 6.4) and stays a true circle; the Modebar never does.
+  const felt = (selector) => css.match(new RegExp(`${selector}\\s*\\{[^}]*background-image:([^;]*);`, "s"))?.[1].replace(/\s+/g, " ").trim();
+  assert.match(felt("\\.velvet-pad"), /--felt-wool-tile.*--dye-sheen.*--dye-with.*--dye-against/);
+  assert.equal(felt("\\.round-button\\.primary"), felt("\\.velvet-pad"), "Play/Pause is cut from the same felt as the pad");
+  for (const [, body] of css.matchAll(/\.round-button\.primary \{([^}]*)\}/g)) {
+    assert.equal(/(?<!-)width: (\d+px)/.exec(body)?.[1], /(?<!-)height: (\d+px)/.exec(body)?.[1], "Play/Pause stays round");
+  }
   assert.doesNotMatch(css, /\.modebar::before\s*\{[^}]*--dye-against/s, "Modebar indicator must stay Quiet Champagne filament, never dyed felt");
 
   // Two-Axis Precision Seek Ruler, Radio Tuning Band, and Expanding Fabric Swatch Book markup hooks exist.
