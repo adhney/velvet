@@ -3436,7 +3436,7 @@
   }
 
   function tmdbIdOf(mediaId) {
-    const match = /^(?:series|anime|tv|movie):(\d{1,10})$/.exec(mediaId || "");
+    const match = /^(?:series|anime|tv|show|movie):(\d{1,10})$/.exec(mediaId || "");
     return match ? Number(match[1]) : null;
   }
 
@@ -4719,6 +4719,8 @@
     renderTitleRadar();
     if (!acknowledgedWithServer) loadRadar();
     openSheet(titleSheet);
+    // A closed sheet has no width to measure, so the label is fitted once it is on screen.
+    writeTvLabel($("title-play-label"));
     const body = titleSheet.querySelector(".sheet-body");
     body.scrollTop = 0;
     delete body.dataset.scrolled;
@@ -15669,20 +15671,23 @@
     container.replaceChildren(...cards);
   }
 
+  /** The probe button and both of its labels: CSS shows the long one, or the short one on phones. */
+  function setDiagnosticsProbing(probing) {
+    diagnosticsProbing = probing;
+    const button = $("diag-probe");
+    button.disabled = probing;
+    if (probing) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
+    setText($("diag-probe-label"), probing ? "Checking providers…" : "Run live provider checks");
+    setText($("diag-probe-label-short"), probing ? "Checking…" : "Run checks");
+  }
+
   async function loadDiagnostics({ probe = false } = {}) {
     const reqId = ++diagnosticsReqId;
-    const probeBtn = $("diag-probe");
-    const probeLabel = $("diag-probe-label");
 
-    if (probe) {
-      diagnosticsProbing = true;
-      probeBtn.disabled = true;
-      probeBtn.setAttribute("aria-busy", "true");
-      setText(probeLabel, "Checking providers…");
-      setText($("diag-probe-label-short"), "Checking…");
-    } else if (!diagnosticsData) {
-      $("diag-loading").hidden = false;
-    }
+    // A plain load replaces a probe still in flight, whose own cleanup is then skipped.
+    if (probe || diagnosticsProbing) setDiagnosticsProbing(probe);
+    if (!probe && !diagnosticsData) $("diag-loading").hidden = false;
     renderInlineAlert($("diag-error"), null);
 
     try {
@@ -15740,12 +15745,7 @@
         err.hint || null,
       );
     } finally {
-      if (reqId === diagnosticsReqId && probe) {
-        diagnosticsProbing = false;
-        probeBtn.disabled = false;
-        probeBtn.removeAttribute("aria-busy");
-        setText(probeLabel, "Run live provider checks");
-      }
+      if (reqId === diagnosticsReqId && probe) setDiagnosticsProbing(false);
     }
   }
 
@@ -17979,6 +17979,7 @@
   }
 
   function failWatch(media) {
+    media.failedAt = titleTime();
     pauseVideo({ report: false });
     media.failed = true;
     clearTimeout(watch.holdTimer);
@@ -17986,9 +17987,27 @@
     watch.feeder = null;
     watch.lane = { kind: "handoff" };
     setHold("Playback stalled here. You can retry or open it in another app.");
-    const retryBtn = $("watch-retry-btn");
-    if (retryBtn) retryBtn.hidden = false;
+    $("watch-retry-btn").hidden = false;
+    updateSkipPill(media.failedAt);
     renderWatch();
+  }
+
+  /** Retry after failWatch(): start this lane again where it stopped, with a fresh automatic recovery. */
+  function retryWatch() {
+    const session = watch.session;
+    const media = watchMedia;
+    if (!session || !media?.failed) return;
+    const at = media.failedAt;
+    const options = { autoplay: true, recoveryUsed: false };
+    $("watch-retry-btn").hidden = true;
+    if (session.playlist === "event") {
+      // resumeHere() asks the Brain for a new playlist, and ignores a player that is still marked failed.
+      media.failed = false;
+      watch.lane = watchLaneFor(session, screenCaps());
+      resumeHere(at, options);
+    } else {
+      attachSession(session, { at, ...options });
+    }
   }
 
   function pauseVideo({ report = true } = {}) {
@@ -18029,6 +18048,7 @@
     const inlineStream = watch.pendingInlineStream?.sid === session.sid ? watch.pendingInlineStream : null;
     if (inlineStream) watch.pendingInlineStream = null;
     detachMedia();
+    $("watch-retry-btn").hidden = true;
     const lane = watchLaneFor(session, screenCaps());
     watch.lane = lane;
     if (lane.kind === "handoff") {
@@ -18043,7 +18063,7 @@
     const media = watchMedia = {
       metadata: false, started: false, internalSeek: null, seekVersion: 0, frame: null,
       wantPlay: autoplay, autoplayPending: autoplay, playAttempt: 0, lastTime: mediaStart, stallTimer: 0,
-      sustainedSince: 0, resuming: null, recoveryUsed, failed: false,
+      sustainedSince: 0, resuming: null, recoveryUsed, failed: false, failedAt: mediaStart,
     };
     clearTimeout(watch.holdTimer);
     setHold("Getting it ready…");
@@ -18282,7 +18302,10 @@
   function ensureScriptTextTrack() {
     if (!watch.subTrack && canUseScriptTextTrack()) {
       watch.subTrack = watchVideo.addTextTrack("subtitles", "Subtitles", "");
-      if (watch.subTrack) watch.subTrack.mode = "disabled";
+      if (watch.subTrack) {
+        watch.subTrack.mode = "disabled";
+        watch.subTrack.addEventListener?.("cuechange", renderSubtitleOverlay);
+      }
     }
     return watch.subTrack;
   }
@@ -18433,6 +18456,8 @@
         st.complete = !sub.progressive;
       }
       track.mode = watch.subId === sub.id ? "showing" : "disabled";
+      // A paused picture sends no timeupdate: draw the new cues now.
+      renderSubtitleOverlay();
       settleClock(sub);
     } catch {
       if (st.gen === gen) {
@@ -18626,6 +18651,7 @@
         if (track.dataset) track.dataset.sourceUrl = nextUrl;
         track.src = srcUrl;
         watchVideo.append(track);
+        track.track?.addEventListener?.("cuechange", renderSubtitleOverlay);
         watch.activeTrackEl = track;
         applySubs();
       };
@@ -18832,40 +18858,40 @@
     }
   }
 
+  /** Intro and recap marks for the episode, from the Brain (`EpisodeSegmentsResponse`, in milliseconds). */
   async function fetchWatchSegments(session) {
     watch.segments = [];
     watch.skippedSegs = new Set();
     updateSkipPill(0);
-    if (!session) return;
-    if (sessionPrefs().skip_segments === "off") return;
-    const season = Number.isInteger(session.season) && session.season > 0 ? session.season : null;
-    const episode = Number.isInteger(session.episode) && session.episode > 0 ? session.episode : null;
-    if (!season || !episode) return;
-    let tmdbId = Number.isInteger(session.tmdb_id) && session.tmdb_id > 0 ? session.tmdb_id : null;
-    if (!tmdbId && typeof session.media_id === "string") {
-      const m = /^(?:series|tv|show|anime)(?::tmdb)?:(d+)$/i.exec(session.media_id);
-      if (m) tmdbId = Number(m[1]);
-    }
-    if (!tmdbId) return;
+    if (!session || sessionPrefs().skip_segments === "off") return;
+    const tmdbId = tmdbIdOf(session.media_id);
+    const season = positiveInt(session.season);
+    const episode = positiveInt(session.episode);
+    if (!tmdbId || !season || !episode) return;
     const sid = session.sid;
+    // The Brain needs the length to look up anime openings and to drop marks made for another cut.
+    const durationMs = Math.round(Number(session.duration_secs) * 1000);
+    const query = durationMs > 0 ? `?actual_duration_ms=${durationMs}` : "";
     try {
-      const res = await getJson(`/api/v1/series/${tmdbId}/season/${season}/episode/${episode}/segments`);
+      const res = await getJson(`/api/v1/series/${tmdbId}/season/${season}/episode/${episode}/segments${query}`);
       if (watch.session?.sid !== sid) return;
-      const list = Array.isArray(res?.segments) ? res.segments : (Array.isArray(res) ? res : []);
-      watch.segments = list
-        .map((s) => ({
-          kind: String(s.kind || s.type || "intro").toLowerCase(),
-          start: Number(s.start_secs ?? s.start ?? NaN),
-          end: Number(s.end_secs ?? s.end ?? NaN),
-          label: cleanString(s.label) || "",
-        }))
-        .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end - s.start >= 3 && (s.kind === "intro" || s.kind === "opening" || s.kind === "recap"));
+      watch.segments = (Array.isArray(res?.segments) ? res.segments : [])
+        .filter((s) => (s?.kind === "intro" || s?.kind === "recap")
+          && Number.isFinite(s.start_ms) && Number.isFinite(s.end_ms)
+          && s.start_ms >= 0 && s.end_ms - s.start_ms >= 3000)
+        .map((s) => ({ kind: s.kind, start: s.start_ms / 1000, end: s.end_ms / 1000 }));
       updateSkipPill(titleTime());
-    } catch { /* segments optional on 0.6.0 */ }
+    } catch { /* playback never waits for these */ }
+  }
+
+  /** The TV's rule: "auto_intros" leaves recaps to the viewer, "auto_all" skips both. */
+  function skipsAutomatically(kind) {
+    const mode = sessionPrefs().skip_segments;
+    return mode === "auto_all" || (mode === "auto_intros" && kind === "intro");
   }
 
   function activeSkipSegment(pos) {
-    if (!watch.session || !watch.segments.length || sessionPrefs().skip_segments === "off") return null;
+    if (!watch.session || watch.lane?.kind === "handoff" || sessionPrefs().skip_segments === "off") return null;
     for (const seg of watch.segments) {
       if (pos >= seg.start && pos < seg.end - 2) return seg;
     }
@@ -18881,15 +18907,15 @@
       return;
     }
     const key = `${seg.kind}:${seg.start}`;
-    if (sessionPrefs().skip_segments === "auto" && !watch.skippedSegs.has(key)) {
+    if (skipsAutomatically(seg.kind) && watchVideo.paused === false && watch.pendingSeek === null && !watch.skippedSegs.has(key)) {
       watch.skippedSegs.add(key);
       seekTitle(seg.end);
       showWatchSeekToast(seg.kind === "recap" ? "Skipped recap" : "Skipped intro");
       pill.hidden = true;
       return;
     }
-    const isAnime = String(watch.session?.media_id || "").startsWith("anime:") || String(watch.session?.media_id || "").startsWith("al:");
-    const label = seg.label || (seg.kind === "recap" ? "Skip recap" : (isAnime ? "Skip opening" : "Skip intro"));
+    const isAnime = kindFor(watch.session.media_id) === "anime";
+    const label = seg.kind === "recap" ? "Skip recap" : isAnime ? "Skip opening" : "Skip intro";
     setText($("watch-skip-label"), label);
     pill.hidden = false;
   }
@@ -20621,16 +20647,7 @@
     seasonData = null;
     diagnosticsProbed = false;
     $("diag-loading").hidden = true;
-    if (diagnosticsProbing) {
-      diagnosticsProbing = false;
-      const probeBtn = $("diag-probe");
-      if (probeBtn) {
-        probeBtn.disabled = false;
-        probeBtn.removeAttribute("aria-busy");
-      }
-      setText($("diag-probe-label"), "Run live provider checks");
-      setText($("diag-probe-label-short"), "Run checks");
-    }
+    if (diagnosticsProbing) setDiagnosticsProbing(false);
     $("diag-content")?.replaceChildren();
     $("diag-copy").disabled = true;
     $("tab-diag-badge").hidden = true;
@@ -22020,11 +22037,8 @@
   });
   $("watch-retry-btn")?.addEventListener("click", (event) => {
     event?.stopPropagation?.();
-    if (!watch.session) return;
     haptic();
-    $("watch-retry-btn").hidden = true;
-    setHold("Retrying…");
-    resumeHere(titleTime(), { autoplay: true, recoveryUsed: false });
+    retryWatch();
   });
   $("watch-sub-offset-minus")?.addEventListener("click", (e) => { e?.stopPropagation?.(); haptic(); setSubtitleOffset((watch.subOffset || 0) - 0.5); });
   $("watch-sub-offset-plus")?.addEventListener("click", (e) => { e?.stopPropagation?.(); haptic(); setSubtitleOffset((watch.subOffset || 0) + 0.5); });
@@ -22175,7 +22189,7 @@
     clearTimeout(watch.holdTimer);
     watch.buffering = false;
     if ($("watch-retry-btn")) $("watch-retry-btn").hidden = true;
-    if (watch.hold === "Loading…" || watch.hold === "Retrying…" || watch.hold === "Getting it ready…" || watch.hold === "Tap play to start" || watch.hold.startsWith("Playing on ")) setHold("");
+    if (watch.hold === "Loading…" || watch.hold === "Getting it ready…" || watch.hold === "Tap play to start" || watch.hold.startsWith("Playing on ")) setHold("");
     if (watch.session) setMediaSession(watch.session);
     setMediaSessionPlaybackState("playing");
     recordWatchDiag("playing");

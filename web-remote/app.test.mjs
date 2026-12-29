@@ -11663,7 +11663,8 @@ test("Original timing is remembered for the subtitle through Off and a new lease
 test("desktop layout: the header keeps the room pill clear of the centred capsule, the remote grid keeps its header row, and the seek ruler spans the Watch Here deck", () => {
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
   assert.match(css, /\.top:has\(\.room-bar:not\(\[hidden\]\)\) \.room-row \{ grid-column: 1 \/ -1; grid-row: 2; justify-self: start; \}/);
-  assert.match(css, /\.app\[data-mode="remote"\]:not\(\[data-here="true"\]\) > \.ptr-indicator \{ grid-column: 1 \/ -1; grid-row: 1; \}/);
+  // The capsule is drawn over the page and ends 67px down: an active pull to refresh floats below it.
+  assert.match(css, /\.ptr-indicator \{\s*position: fixed;[^}]*top: calc\(env\(safe-area-inset-top, 0px\) \+ 76px\);/);
   assert.match(css, /\.app\[data-here="true"\] \.watch-body > \.seek-ruler-band \{ grid-column: 1 \/ -1; \}/);
   assert.match(css, /:has\(#watch-ready:not\(\[hidden\]\)\) \.now \{\s*grid-column: 1 \/ -1;/);
   const js = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
@@ -11800,4 +11801,245 @@ test("desktop Remote and Browse keep the same horizontal layout across tabs", ()
   assert.equal(value(remote, "padding"), undefined);
   assert.equal(value(browse, "padding"), undefined);
   assert.equal(value("html", "scrollbar-gutter"), "stable");
+});
+
+test("the mode bar is never hidden, so Browse stays one tap away in a sideways Watch Here", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.doesNotMatch(css, /\.modebar(?:\[[^\]]*\])? \{[^}]*(?:display: none|visibility: hidden)/);
+});
+
+test("Retry after a stalled growing playlist asks the Brain for a new one, and is offered again when that stalls too", async (t) => {
+  let up = true;
+  const base = { ...SESSION, lane: "remux", playlist: "event", url: "/api/v1/watch/s1/index.m3u8", mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"' };
+  const { remote, video, sent, mse, clock } = await catchRemux(t, {
+    playlist: "event", start: 100, count: 1,
+    overrides: {
+      "POST /api/v1/watch/s1/resume": (body) => (up ? [200, { ...base, start_secs: body.position_secs, offset_secs: body.position_secs }] : [502, { error: "down" }]),
+    },
+  });
+  const retry = remote.elementById("watch-retry-btn");
+  const hold = remote.elementById("watch-hold");
+  await clock.advance(28000);
+  await clock.advance(28000);
+  assert.match(hold.textContent, /Playback stalled here/);
+  assert.equal(retry.hidden, false);
+  assert.equal(sent("/resume").length, 1, "only the automatic recovery so far");
+
+  // The Brain is down: the request goes out, fails, and Retry comes back.
+  up = false;
+  retry.dispatch("click");
+  assert.equal(retry.hidden, true, "one tap, one attempt");
+  await settle();
+  assert.deepEqual(sent("/resume").map((r) => r.body), [{ position_secs: 100 }, { position_secs: 100 }]);
+  assert.match(hold.textContent, /Playback stalled here/);
+  assert.equal(retry.hidden, false);
+
+  // It answers again: a new player starts where the old one stopped, and plays.
+  up = true;
+  const players = mse.sources.length;
+  retry.dispatch("click");
+  await settle();
+  assert.equal(sent("/resume").length, 3);
+  assert.equal(mse.sources.length, players + 1);
+  mse.sources.at(-1).open();
+  video.dispatch("loadedmetadata");
+  await clock.advance(0);
+  video.dispatch("playing");
+  assert.equal(video.paused, false);
+  assert.equal(hold.textContent, "");
+  assert.equal(retry.hidden, true);
+  assert.equal(remote.api.watchState.lane.kind, "mse");
+});
+
+test("Retry on a complete playlist or a plain file loads it again from the same moment", async (t) => {
+  const vod = await catchRemux(t, { start: 40, rangeFor: fixtureRange });
+  await vod.clock.advance(28000);
+  await vod.clock.advance(28000);
+  assert.equal(vod.remote.elementById("watch-retry-btn").hidden, false);
+  const loads = vod.sent("/index.m3u8").length;
+  vod.remote.elementById("watch-retry-btn").dispatch("click");
+  await vod.clock.advance(0);
+  assert.equal(vod.sent("/index.m3u8").length, loads + 1);
+  assert.equal(vod.sent("/resume").length, 0, "a complete playlist needs no new one");
+  assert.equal(vod.remote.api.watchState.pendingSeek, 40);
+
+  const { remote, video } = await caught();
+  const sources = [];
+  let src = video.src;
+  Object.defineProperty(video, "src", { configurable: true, get: () => src, set: (next) => { src = next; sources.push(next); } });
+  video.currentTime = 4400;
+  video.dispatch("error"); // the automatic recovery
+  assert.equal(sources.length, 1);
+  video.dispatch("error");
+  const retry = remote.elementById("watch-retry-btn");
+  assert.equal(retry.hidden, false);
+  assert.equal(remote.elementById("watch").dataset.state, "handoff");
+  retry.dispatch("click");
+  assert.equal(sources.length, 2);
+  assert.match(sources[1], /\/api\/v1\/watch\/s1\/file/);
+  assert.equal(retry.hidden, true);
+  video.dispatch("loadedmetadata");
+  assert.equal(video.currentTime, 4400);
+  await settle();
+  video.dispatch("playing");
+  assert.equal(remote.elementById("watch").dataset.state, "playing");
+  assert.equal(remote.elementById("watch-hold").textContent, "");
+  video.dispatch("error");
+  video.dispatch("error");
+  assert.equal(retry.hidden, false, "a second failure offers Retry again");
+});
+
+test("Skip Intro reads the Brain's episode marks in milliseconds and follows the viewer's skip setting", async () => {
+  const marks = { segments: [
+    { kind: "recap", source: "intro_db", start_ms: 10000, end_ms: 40500 },
+    { kind: "intro", source: "chapter", start_ms: 60000, end_ms: 150250 },
+    { kind: "credits", source: "intro_db", start_ms: 7000000, end_ms: 7400000 },
+    { kind: "intro", source: "user", start_ms: null, end_ms: 90000 },
+  ] };
+  const start = async (mode, session = {}) => {
+    const route = "GET /api/v1/series/1399/season/1/episode/1/segments";
+    const watching = { ...SESSION, ...session };
+    const harness = watchRemote(catchRoutes({
+      "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", state: "confirmed", watch: watching }],
+      "GET /api/v1/watch/s1": () => [200, watching],
+      [route]: () => [200, marks],
+    }));
+    const { remote, video } = harness;
+    if (mode) remote.api.applyPlaybackPrefs({ skip_segments: mode });
+    await remote.api.connect();
+    remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+    await settle();
+    remote.elementById("catch-here").dispatch("click");
+    await settle();
+    video.dispatch("loadedmetadata");
+    video.dispatch("playing");
+    await settle();
+    const at = (seconds) => { video.currentTime = seconds; video.dispatch("timeupdate"); return video.currentTime; };
+    return { ...harness, at, pill: remote.elementById("watch-skip-pill"), label: remote.elementById("watch-skip-label"), asked: harness.calls.filter((c) => c.path.includes("/segments")) };
+  };
+
+  const ask = await start();
+  assert.deepEqual(ask.asked.map((c) => c.path), ["/api/v1/series/1399/season/1/episode/1/segments?actual_duration_ms=7440000"]);
+  assert.equal(ask.at(5), 5);
+  assert.equal(ask.pill.hidden, true);
+  assert.equal(ask.at(20), 20, "asking never moves the picture");
+  assert.equal(ask.pill.hidden, false);
+  assert.equal(ask.label.textContent, "Skip recap");
+  ask.at(70);
+  assert.equal(ask.label.textContent, "Skip intro");
+  ask.pill.dispatch("click");
+  assert.equal(ask.video.currentTime, 150.25);
+  assert.equal(ask.pill.hidden, true);
+  assert.equal(ask.at(7100), 7100);
+  assert.equal(ask.pill.hidden, true, "credits are not an intro");
+
+  const intros = await start("auto_intros");
+  assert.equal(intros.at(20), 20, "a recap is left to the viewer");
+  assert.equal(intros.pill.hidden, false);
+  intros.video.paused = true;
+  assert.equal(intros.at(61), 61, "never while paused");
+  intros.video.paused = false;
+  assert.equal(intros.at(61), 150.25);
+  assert.equal(intros.at(70), 70, "going back into it is a choice");
+  assert.equal(intros.pill.hidden, false);
+
+  const all = await start("auto_all");
+  assert.equal(all.at(20), 40.5);
+  assert.equal(all.at(61), 150.25);
+
+  const off = await start("off");
+  assert.equal(off.asked.length, 0);
+  assert.equal(off.at(70), 70);
+  assert.equal(off.pill.hidden, true);
+
+  const film = await start("auto_all", { media_id: "movie:603", season: undefined, episode: undefined });
+  assert.equal(film.asked.length, 0);
+});
+
+test("captions on a paused picture change with their timing at once, and with the browser's own cue changes", async () => {
+  const { remote, video, row, api } = await timedSubtitle();
+  const { document } = remote.sandbox;
+  const create = document.createElement;
+  document.createElement = (tag) => {
+    const node = create(tag);
+    let own = "";
+    Object.defineProperty(node, "textContent", {
+      get: () => own || node.children.map((child) => child.textContent).join(""),
+      set: (text) => { own = text; },
+    });
+    return node;
+  };
+  const shown = () => remote.elementById("watch-sub-bottom").children.map((cue) => cue.textContent);
+  video.paused = true;
+  video.currentTime = 121;
+  video.dispatch("timeupdate");
+  assert.deepEqual(shown(), ["clock"]);
+  // No timeupdate from here on: the picture is paused.
+  await row(/Original timing/);
+  assert.deepEqual(shown(), ["original"]);
+  await row(/Time to this file/);
+  assert.deepEqual(shown(), ["clock"]);
+
+  const listeners = {};
+  const track = { mode: "disabled", cues: [], addCue() {}, removeCue() {}, addEventListener: (type, run) => { listeners[type] = run; } };
+  video.addTextTrack = () => track;
+  api.watchState.subTrack = null;
+  await row(/^Off/);
+  assert.deepEqual(shown(), []);
+  await row(/^English/);
+  video.currentTime = 200;
+  listeners.cuechange();
+  assert.deepEqual(shown(), []);
+  video.currentTime = 121;
+  listeners.cuechange();
+  assert.deepEqual(shown(), ["clock"]);
+});
+
+test("the provider check button resets both of its labels, and the short one on phones is a real name", async () => {
+  const probes = [];
+  const { connect, remote, node } = profileFixture({
+    "GET /api/v1/diagnostics": (_body, calls) => (calls.at(-1).path.includes("probe=1")
+      ? new Promise((resolve) => { probes.push(resolve); })
+      : [200, { slots: [], devices: [] }]),
+  });
+  const labels = () => [node("diag-probe-label").textContent, node("diag-probe-label-short").textContent, node("diag-probe").disabled];
+  const idle = ["Run live provider checks", "Run checks", false];
+  const busy = ["Checking providers…", "Checking…", true];
+  await connect();
+  remote.api.openSetupSheet("diagnostics");
+  await settle();
+  for (const reply of [[200, { slots: [], devices: [] }], [500, { error: "no" }]]) {
+    node("diag-probe").dispatch("click");
+    assert.deepEqual(labels(), busy);
+    await settle();
+    probes.pop()(reply);
+    await settle();
+    assert.deepEqual(labels(), idle, `after a ${reply[0]}`);
+  }
+  // Reopening the tab replaces a check still in flight.
+  node("diag-probe").dispatch("click");
+  await settle();
+  remote.api.setActiveSetupTab("diagnostics", { load: true });
+  assert.deepEqual(labels(), idle);
+  await settle();
+  probes.pop()([200, { slots: [], devices: [] }]);
+  await settle();
+  assert.deepEqual(labels(), idle);
+
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const button = /<button[^>]*id="diag-probe"[\s\S]*?<\/button>/.exec(html)[0];
+  for (const [span] of button.matchAll(/<span[^>]*>/g)) assert.doesNotMatch(span, /aria-hidden/, "whichever label shows names the button");
+});
+
+test("an Up Next episode opens with its Play label already fitted, before any detail arrives", async () => {
+  const { connect, node, remote } = profileFixture({ "GET /api/v1/series/1399": () => new Promise(() => {}) });
+  await connect();
+  const label = node("title-play-label");
+  const open = () => node("title-sheet").open;
+  // A closed dialog has no layout: both widths read 0.
+  Object.defineProperty(label, "clientWidth", { configurable: true, get: () => (open() ? 160 : 0) });
+  Object.defineProperty(label, "scrollWidth", { configurable: true, get: () => (open() ? label.textContent.length * 8 : 0) });
+  remote.api.openTitle(remote.api.titleFromItem(GOT), { season: 1, episode: 2 });
+  assert.equal(label.textContent, "Play on TV · S1 E2");
+  assert.match(node("title-play").getAttribute("aria-label"), /^Play on Living Room · S01 · E02/);
 });

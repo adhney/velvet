@@ -2674,6 +2674,10 @@ button {
   .diag-probe-full { display: none; }
   .diag-probe-short { display: inline; }
 }
+@media (max-width: 350px) {
+  .diag-toolbar { gap: 6px; }
+  .diag-action, .diag-reload { padding-inline: 8px; }
+}
 
 .diag-content { display: flex; flex-direction: column; gap: 12px; }
 .diag-card {
@@ -3715,6 +3719,20 @@ button {
   .thumb-zone { gap: 6px; }
   .pad-bar { display: none; }
 }
+/* Upright, with two TVs, Watch Here and Up Next all showing, the cards alone would push the keys under the
+   mode bar. The badges are hidden here, so the Watch Here pill leaves its own row and sits beside Stop as an icon. */
+@media (max-height: 600px) and (orientation: portrait) {
+  .now-live { padding-block: 4px; }
+  .now-art { width: 28px; height: 42px; }
+  .now-text { flex-direction: row; align-items: center; }
+  .now-title-row { flex: 1; min-width: 0; }
+  .now-meta-row { flex: none; margin: 0; }
+  .now-next.catch-pill { width: 40px; min-height: 40px; padding: 0; justify-content: center; }
+  .now-next.catch-pill::after { inset: -2px; }
+  .now-next.catch-pill > .icon:first-child { width: 18px; height: 18px; }
+  .catch-pill-label { display: none; }
+  .times { margin-bottom: 2px; }
+}
 
 /* iPhone SE class: stream-format badges yield so Back/Home/Trailer stay above the mode bar. */
 @media (max-height: 700px) {
@@ -3754,7 +3772,6 @@ button {
 
 /* ---------- Landscape phones ---------- */
 @media (orientation: landscape) and (max-height: 520px) {
-  .toast { inset: auto auto calc(env(safe-area-inset-bottom, 0px) + 12px) 50%; }
   .sheet-head { padding: 12px 16px 6px; }
   /* The thumb zone owns column 2 top to bottom: size the D-pad from what is
      left after the mode bar, the home-indicator inset, the app padding,
@@ -4046,6 +4063,8 @@ button {
   .top .wordmark-button::after { content: ""; position: absolute; inset: 0 -9px; }
   .top .wordmark-svg { flex: none; clip-path: inset(0 72% 0 0); }
   .room-row { flex: 1 1 auto; }
+  /* A long TV name gives way, not the buttons: pushed past the edge they widen the page and drop the mode bar. */
+  .top .top-actions { flex: none; }
   .room-bar-text { flex-direction: column; align-items: flex-start; gap: 1px; line-height: 1.25; }
   .room-bar-text > * { max-width: 100%; }
   .room-bar-dot { display: none; }
@@ -5073,9 +5092,6 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
 @media (orientation: landscape) and (max-height: 520px) {
   .app[data-here="true"] .now { grid-column: 1 / -1; }
   .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage { max-height: 62dvh; aspect-ratio: auto; height: 62dvh; }
-  /* Sideways the picture needs the height: the tabs return with the phone upright. */
-  .app[data-here="true"]:not([data-mode="browse"]) { padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px); }
-  .app[data-here="true"]:not([data-mode="browse"]) ~ .modebar { display: none; }
 }
 
 /* Watch Here on shorter phones: the last controls clear the mode bar with less scrolling. */
@@ -5097,6 +5113,30 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .watch-ready-commit { flex: 1 1 auto; width: auto; min-width: 0; padding: 0 12px; }
   .watch-ready-commit .icon { display: none; }
   .watch-ready-cancel { flex: none; width: auto; min-height: 50px; padding-inline: 14px; }
+}
+
+@media (orientation: landscape) and (max-height: 520px) {
+  /* The Watch Here confirmation replaces the pad, so it takes both columns, and lies flat enough
+     that its buttons clear the mode bar. */
+  .app:has(#watch-ready:not([hidden])) .now {
+    grid-column: 1 / -1;
+    width: min(100%, 640px);
+    justify-self: center;
+  }
+  .watch-ready {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: center;
+    min-height: 0;
+    padding: 2px 0;
+    gap: 6px 16px;
+  }
+  .watch-ready[hidden] { display: none; }
+  .watch-ready-art { width: 48px; height: 72px; }
+  .watch-ready-note { font-size: 13px; padding: 8px 12px; }
+  .watch-ready-actions { grid-column: 1 / -1; flex-direction: row; }
+  .watch-ready-commit { flex: 1; width: auto; min-height: 48px; }
+  .watch-ready-cancel { flex: none; width: auto; min-height: 48px; padding-inline: 20px; }
 }
 
 /* ---------- Watch here: the Audio and Subtitles pickers ---------- */
@@ -5637,6 +5677,21 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     grid-template-columns: 116px 136px 116px;
     gap: 4px;
   }
+  /* Pull to refresh floats just below the capsule, out of the page's flow: it never slides behind
+     the capsule, and the header does not move for it. */
+  .ptr-indicator {
+    position: fixed;
+    z-index: 5;
+    top: calc(env(safe-area-inset-top, 0px) + 76px);
+    left: 50%;
+    translate: -50% 0;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: 999px;
+    border: 1px solid var(--divider);
+    background: var(--control);
+    pointer-events: none;
+  }
   .modebar [role="tab"] {
     min-height: 40px;
     border-radius: 999px;
@@ -5652,9 +5707,6 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
     row-gap: 14px;
     align-content: start;
   }
-  /* The pull-to-refresh indicator is the first grid child; pin it with the header so it
-     does not take the header's cell and push the header and now-playing down a row. */
-  .app[data-mode="remote"]:not([data-here="true"]) > .ptr-indicator { grid-column: 1 / -1; grid-row: 1; }
   .app[data-mode="remote"]:not([data-here="true"]) .top { grid-column: 1 / -1; grid-row: 1; }
   .app[data-mode="remote"]:not([data-here="true"]) .away-recovery-hint,
   .app[data-mode="remote"]:not([data-here="true"]) .setup-banner,
@@ -5678,16 +5730,6 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .app[data-mode="remote"]:not([data-here="true"]) .nav-deck {
     flex: 0 0 248px;
     height: 248px;
-  }
-  /* On the remote grid the empty refresh indicator shares the header row.
-     Remove the extra flex gap on Browse so the header stays at the same height. */
-  .app[data-mode="browse"]:not([data-here="true"]) > .ptr-indicator + .top {
-    margin-top: -12px;
-  }
-}
-@media (min-width: 900px) and (min-height: 540px) and (max-height: 740px) {
-  .app[data-mode="browse"]:not([data-here="true"]) > .ptr-indicator + .top {
-    margin-top: -8px;
   }
 }
 

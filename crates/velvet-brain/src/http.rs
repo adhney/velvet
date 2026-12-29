@@ -8510,7 +8510,7 @@ mod tests {
         assert_eq!(fallback.headers()[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(fallback.headers()[header::CACHE_CONTROL], "no-store");
         assert!(fallback.text().await.unwrap().contains("wordmark-svg"));
-        let asset = get("/remote/fonts/plus-jakarta-sans-variable.woff2")
+        let asset = get("/remote/fonts/plus-jakarta-sans-regular.woff2")
             .send()
             .await
             .unwrap();
@@ -11330,7 +11330,7 @@ mod tests {
         // Fonts/icons: immutable for a year, fonts never re-compressed.
         let font = raw
             .get(format!(
-                "{base}/remote/fonts/plus-jakarta-sans-variable.woff2"
+                "{base}/remote/fonts/plus-jakarta-sans-regular.woff2"
             ))
             .header(header::ACCEPT_ENCODING, "gzip")
             .send()
@@ -12242,10 +12242,17 @@ mod tests {
             html.contains("wordmark-svg"),
             "wordmark-svg missing from index.html"
         );
-        assert!(
-            html.contains("fonts/plus-jakarta-sans-variable.woff2"),
-            "Plus Jakarta Sans preload missing"
-        );
+        for preload in [
+            "plus-jakarta-sans-regular.woff2",
+            "plus-jakarta-sans-semibold.woff2",
+            "fraunces-soft-semibold.woff2",
+            "jetbrains-mono-medium.woff2",
+        ] {
+            assert!(
+                html.contains(&format!(r#"rel="preload" href="fonts/{preload}""#)),
+                "{preload} preload missing"
+            );
+        }
         assert!(
             !html.contains("newsreader-regular.woff2"),
             "retired Newsreader preload still in index.html"
@@ -12274,10 +12281,16 @@ mod tests {
         // Self-hosted v3 OFL font payload budgets and license files.
         let fonts_dir = web_dir.join("fonts");
         for (file, max_kb) in [
-            ("fraunces-variable.woff2", 48),
-            ("plus-jakarta-sans-variable.woff2", 48),
-            ("jetbrains-mono-variable.woff2", 48),
+            ("fraunces-soft-semibold.woff2", 24),
+            ("plus-jakarta-sans-regular.woff2", 16),
+            ("plus-jakarta-sans-semibold.woff2", 16),
+            ("plus-jakarta-sans-bold.woff2", 16),
+            ("jetbrains-mono-medium.woff2", 24),
         ] {
+            assert!(
+                css.contains(&format!("fonts/{file}")),
+                "{file} is not loaded by styles.css"
+            );
             let size = std::fs::metadata(fonts_dir.join(file)).expect(file).len();
             assert!(
                 size > 0 && size < max_kb * 1024,

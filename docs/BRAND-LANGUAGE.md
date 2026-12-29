@@ -189,9 +189,9 @@ Every face is SIL OFL-licensed and bundled locally (zero remote font requests at
 
 | Role | Family | Files | Strict Rule |
 | :--- | :--- | :--- | :--- |
-| **Brand Display & Editorial Titles** | **Fraunces** (`SOFT 100`, `opsz 72`, `400–700`, SemiBold `600` lead) | `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2`, `client-tv/web-shell/fonts/fraunces-soft-semibold.woff2` | Lowercase `velvet` wordmark, debossed hero supergraphics, site headlines, TV banner, and 10-ft / phone film & section titles. |
-| **App UI & Body Copy** | **Plus Jakarta Sans** (`400–700`) | `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | Every button, label, metadata line, synopsis, and body paragraph across web, `/remote`, and TV. |
-| **Hardware Telemetry & CLI** | **JetBrains Mono** (`400–500`) | `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | Codec lines, timestamps (`Ends at 9:42 PM`), pair codes, bitrate specs, and copyable install commands. |
+| **Brand Display & Editorial Titles** | **Fraunces** (`SOFT 100`, `opsz 72`, `400–700`, SemiBold `600` lead) | `web-remote/fonts/fraunces-soft-semibold.woff2`, `site/public/assets/fonts/fraunces-variable.woff2`, `client-tv/web-shell/fonts/fraunces-soft-semibold.woff2` | Lowercase `velvet` wordmark, debossed hero supergraphics, site headlines, TV banner, and 10-ft / phone film & section titles. |
+| **App UI & Body Copy** | **Plus Jakarta Sans** (`400–700`) | `web-remote/fonts/plus-jakarta-sans-{regular,semibold,bold}.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | Every button, label, metadata line, synopsis, and body paragraph across web, `/remote`, and TV. |
+| **Hardware Telemetry & CLI** | **JetBrains Mono** (`400–500`) | `web-remote/fonts/jetbrains-mono-medium.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | Codec lines, timestamps (`Ends at 9:42 PM`), pair codes, bitrate specs, and copyable install commands. |
 | **CJK Anime Fallback** | **Noto Sans JP** (`400–700`) | System / bundled CJK fallback | Native AniList & SeaDex anime titles (`葬送のフリーレン`). |
 
 **TV font atlas** (`render/text.zig` / Kiln `kiln-bake-atlas` in `build.zig`): five baked static OFL cuts — Plus Jakarta Sans
