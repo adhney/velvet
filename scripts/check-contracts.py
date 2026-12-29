@@ -9,7 +9,8 @@ Checks:
   3. Toolchain version & SHA-256 pin agreement across Dockerfile, release.yml, ci.yml,
      client-tv/engine/build.zig, and client-tv/android/app/build.gradle.kts.
   4. Web Remote subsetted font byte budgets.
-  5. Goose ranker source hash vs generated/ranker.goose.sha256.
+  5. Pure-Rust ranker contract (no stale generated Goose C artifacts or references to them), and
+     every repository file the Dockerfile and release.yml package exists.
   6. Discovery catalog parity: velvet-brain series.rs `build_discovery_catalog` vs the TV
      engine's `BUILTIN_CATEGORIES` defaults (ids, labels, groups, sections, order), including
      the Movies Studios / Series Networks shelves.
@@ -495,29 +496,80 @@ def check_web_font_budgets() -> None:
 
 def check_goose_freshness() -> None:
     ranker_dir = ROOT / "crates/velvet-ranker"
-    stamp = ranker_dir / "generated/ranker.goose.sha256"
-    entries: dict[str, str] = {}
-    for line in stamp.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
+    stale = [p for p in ("generated", "goose", "build.rs") if (ranker_dir / p).exists()]
+    if stale:
+        raise AssertionError(f"Stale Goose ranker artifacts must not coexist with pure-Rust ranker: {stale}")
+    # Everything in the checkout but this file, which has to name them.
+    gone = ("GOOSE-LICENSE", "velvet-ranker/generated", "velvet-ranker/goose")
+    grep = subprocess.run(
+        ["git", "grep", "--untracked", "-l", "-F", *(arg for name in gone for arg in ("-e", name)),
+         "--", ".", ":(exclude)scripts/check-contracts.py"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    if grep.returncode not in (0, 1):  # 1: no match
+        raise AssertionError(f"git grep failed: {grep.stderr.strip()}")
+    if grep.stdout:
+        raise AssertionError(f"Still referencing a removed {' or '.join(gone)}: {grep.stdout.split()}")
+    print("  [ok] Pure-Rust velvet-ranker has no stale generated Goose C artifacts or references")
+
+
+def _shell_commands(text: str) -> list[list[str]]:
+    """The words of each line of `text`, with `\\` continuations joined."""
+    commands = []
+    for line in re.sub(r"\\\n\s*", " ", text).splitlines():
+        try:
+            commands.append(shlex.split(line, comments=True))
+        except ValueError:  # part of a multi-line string or heredoc
             continue
-        digest, rel = line.split(None, 1)
-        entries[rel.strip()] = digest.strip()
-    required = ("goose/ranker.goose", "generated/ranker_goose.c")
-    for rel in required:
-        if rel not in entries:
-            raise AssertionError(
-                f"{stamp.relative_to(ROOT)} missing hash entry for {rel}; "
-                "run crates/velvet-ranker/goose/regenerate.sh"
-            )
-        actual = hashlib.sha256((ranker_dir / rel).read_bytes()).hexdigest()
-        expected = entries[rel]
-        if actual != expected:
-            raise AssertionError(
-                f"{rel} changed ({actual[:12]} != {expected[:12]}); "
-                "run crates/velvet-ranker/goose/regenerate.sh to update generated/ranker_goose.c and its stamp"
-            )
-    print("  [ok] Goose ranker source + generated C hashes match generated/ranker.goose.sha256")
+    return commands
+
+
+# Where release jobs build, download or generate files, relative to the directory of the step.
+BUILD_OUTPUTS = ("dist/", "target/", "zig-out/", "out/homebrew/", "out/scoop/")
+
+
+def check_packaged_files_exist() -> None:
+    """Files copied from the checkout into the image or a release archive must exist.
+
+    A missing one only fails the release itself. Not in the checkout, and so not checked,
+    are `BUILD_OUTPUTS`, absolute and `$`-expanded paths. Any other path is, so that a
+    copy from a removed directory fails here too.
+    """
+    sources: list[tuple[str, str]] = []
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    for words in _shell_commands(dockerfile):
+        if words[:1] != ["COPY"] or any(w.startswith(("--from=", "<<")) for w in words):
+            continue
+        sources += [("Dockerfile", w) for w in words[1:-1] if not w.startswith("--")]
+    in_dockerfile = len(sources)
+
+    for job_name, job in _load_release_yaml()["jobs"].items():
+        for step in job.get("steps", []):
+            cwd = step.get("working-directory")
+            for words in _shell_commands(step.get("run") or ""):
+                if words[:1] == ["cp"]:
+                    sources += [
+                        (f"release.yml job {job_name}", f"{cwd}/{w}" if cwd and not w.startswith(("/", "$")) else w)
+                        for w in words[1:-1]
+                        if not w.startswith(("-", *BUILD_OUTPUTS))
+                    ]
+    if not in_dockerfile or len(sources) == in_dockerfile:
+        raise AssertionError("Found no packaged repository files in Dockerfile or release.yml")
+
+    missing = []
+    checked = set()
+    for where, src in sources:
+        if "$" in src or src.startswith(("/", *BUILD_OUTPUTS)):
+            continue
+        checked.add(src)
+        if not any(ROOT.glob(src.rstrip("/"))):
+            missing.append(f"{where}: {src}")
+    if missing:
+        raise AssertionError(f"Packaged files missing from the repository: {missing}")
+    for required in ("LICENSE", "docs/legal/LICENSE-MIT", "docs/legal/THIRD_PARTY_NOTICES.md"):
+        if required not in checked:
+            raise AssertionError(f"Packaging no longer copies {required}")
+    print(f"  [ok] All {len(checked)} repository files packaged by Dockerfile and release.yml exist")
 
 
 def check_discovery_catalog_parity() -> None:
@@ -1780,6 +1832,7 @@ def main() -> int:
     check_linux_abi_and_packaging_contract()
     check_web_font_budgets()
     check_goose_freshness()
+    check_packaged_files_exist()
     check_discovery_catalog_parity()
     check_http_api_reference()
     subprocess.run([sys.executable, str(ROOT / "scripts/update-third-party-notices.py"), "--check"], check=True)

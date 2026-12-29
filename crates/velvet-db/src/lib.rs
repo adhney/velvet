@@ -9,8 +9,9 @@ use anyhow::{Context, Result, anyhow};
 #[cfg(test)]
 use chrono::TimeZone;
 use chrono::{DateTime, Utc};
+use stamp::{Leased, LeasedConnection};
 use tokio::sync::Mutex;
-use turso::{Builder, Connection, Value as TursoValue};
+use turso::{Connection, Value as TursoValue};
 use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, ExternalIds, HistoryRemoveResponse,
     HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, TrailerResponse,
@@ -24,6 +25,7 @@ pub mod radar;
 pub mod reception;
 mod releases;
 pub mod saved;
+mod stamp;
 pub mod viewer;
 use viewer::ByViewer;
 mod works;
@@ -141,15 +143,15 @@ pub struct CommittedRevision((u32, u64));
 
 #[derive(Clone)]
 pub struct VelvetDb {
-    conn: Arc<Mutex<Connection>>,
+    conn: Arc<Mutex<LeasedConnection>>,
     /// Database handle retained for file-backed DBs so the bulk connection can
     /// reconnect lazily if a cancelled transaction or failed rollback evicts it.
-    bulk_db: Option<Arc<turso::Database>>,
+    bulk_db: Option<Arc<Leased<turso::Database>>>,
     /// Second connection reserved for long bulk publish transactions (adapter
     /// syncs, local scans, inventory deletes) so foreground reads on `conn`
     /// keep running against the last committed snapshot while a publish is in
     /// flight. `None` for in-memory databases or while evicted.
-    bulk: Arc<Mutex<Option<Connection>>>,
+    bulk: Arc<Mutex<Option<LeasedConnection>>>,
     /// Writer gate acquired BEFORE `conn` or `bulk` by foreground writers and
     /// bulk publishes. Prevents a foreground writer from holding `conn` while
     /// waiting on `busy_timeout`, keeping foreground reads unblocked.
@@ -375,17 +377,48 @@ impl DbCache {
 }
 
 /// Connection guard proven to hold `write_gate` before `conn`.
-/// Taking `&WriteConn<'_>` in commit/tx helpers makes bypassing
+/// Taking `&WriteConn` in commit/tx helpers makes bypassing
 /// [`VelvetDb::lock_write_conn`] a compile error.
-pub(crate) struct WriteConn<'a> {
-    _gate: tokio::sync::OwnedMutexGuard<()>,
-    conn: tokio::sync::MutexGuard<'a, Connection>,
-}
+///
+/// Dropped inside a transaction (a cancelled caller, or an early return
+/// between `BEGIN` and `COMMIT`), it rolls back on the Tokio runtime before
+/// it lets go of the connection and the gate. The next [`VelvetDb::lock_conn`]
+/// would do the same, but a bulk publish has its own connection and would
+/// wait for the abandoned write lock until some foreground call came along.
+#[must_use = "dropping the write connection rolls back its open transaction"]
+pub(crate) struct WriteConn(
+    /// Always `Some` until dropped.
+    Option<(
+        tokio::sync::OwnedMutexGuard<()>,
+        tokio::sync::OwnedMutexGuard<LeasedConnection>,
+    )>,
+);
 
-impl std::ops::Deref for WriteConn<'_> {
+impl std::ops::Deref for WriteConn {
     type Target = Connection;
     fn deref(&self) -> &Connection {
-        &self.conn
+        &self.0.as_ref().expect("write connection present").1
+    }
+}
+
+impl Drop for WriteConn {
+    fn drop(&mut self) {
+        let Some((gate, conn)) = self.0.take() else {
+            return;
+        };
+        if conn.is_autocommit().unwrap_or(true) {
+            return;
+        }
+        // Without a runtime the transaction stays open and `lock_conn` undoes it.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _gate = gate;
+                tracing::warn!("rolling back a transaction abandoned by a cancelled database call");
+                if let Err(err) = conn.execute("ROLLBACK", ()).await {
+                    tracing::warn!(error = %err, "failed to roll back an abandoned transaction");
+                }
+            });
+        }
     }
 }
 
@@ -435,20 +468,38 @@ impl HousekeepingReport {
 impl VelvetDb {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        // The engine takes a `str`. A lossy one would name another file.
+        let filename = path
+            .to_str()
+            .with_context(|| format!("database path {} is not valid UTF-8", path.display()))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("failed to create database directory {}", parent.display())
             })?;
         }
-        let filename = path.to_string_lossy();
+        // A database from a newer Velvet is refused before the engine can touch
+        // it. The check after connecting stays, for whatever this cannot read
+        // and for a database this process already has open.
+        let mut open_databases = stamp::open_databases().await;
+        let shared = open_databases.get(path).await?;
+        if let Some(stamp) = open_databases.user_version(path) {
+            check_schema_epoch(stamp, Some(path))?;
+        }
         let existed_nonempty = std::fs::metadata(path)
             .map(|m| m.len() > 0)
             .unwrap_or(false);
-        let file_before = works::search::file_id(&filename);
-        let mut db = Builder::new_local(&filename)
-            .build()
-            .await
-            .with_context(|| format!("failed to open Turso database {}", path.display()))?;
+        let file_before = works::search::file_id(path);
+        let is_shared = shared.is_some();
+        let mut db = match shared {
+            Some(db) => db,
+            None => {
+                let db = Arc::new(Leased::open(filename).await.with_context(|| {
+                    format!("failed to open Turso database {}", path.display())
+                })?);
+                open_databases.insert(path, &db);
+                db
+            }
+        };
         let mut conn = db
             .connect()
             .context("failed to connect to Turso database")?;
@@ -459,17 +510,25 @@ impl VelvetDb {
 
         let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
         let stored_epoch = check_schema_epoch(stamp, Some(path))?;
-        let is_file_backed = works::search::file_id(&filename).is_some();
+        let is_file_backed = works::search::file_id(path).is_some();
         if is_file_backed && existed_nonempty && stored_epoch < SCHEMA_EPOCH {
             // Release all Turso handles before copying so the main file and WAL
             // are quiescent and readable on every OS (including Windows).
             drop(conn);
             drop(db);
+            // Copying closes descriptors too (see `stamp`). Only a failed
+            // migration can leave an old database, or its WAL, open here.
+            anyhow::ensure!(
+                !open_databases.contains(path),
+                "database {} needs a migration but is still open in this process",
+                path.display()
+            );
             snapshot_before_migration(path, stored_epoch)?;
-            db = Builder::new_local(&filename)
-                .build()
-                .await
-                .with_context(|| format!("failed to reopen Turso database {}", path.display()))?;
+            db =
+                Arc::new(Leased::open(filename).await.with_context(|| {
+                    format!("failed to reopen Turso database {}", path.display())
+                })?);
+            open_databases.insert(path, &db);
             conn = db
                 .connect()
                 .context("failed to reconnect to Turso database")?;
@@ -477,19 +536,24 @@ impl VelvetDb {
             conn.busy_timeout(FOREGROUND_BUSY_TIMEOUT)?;
         }
 
-        let file_id = file_before.filter(|&id| works::search::file_id(&filename) == Some(id));
-        let bulk_db = is_file_backed.then(|| Arc::new(db));
+        let file_id = file_before.filter(|&id| works::search::file_id(path) == Some(id));
+        let search = works::search::SearchCache::new(filename, file_id, db.lease());
+        let bulk_db = is_file_backed.then_some(db);
         let this = Self {
             conn: Arc::new(Mutex::new(conn)),
             bulk_db,
             bulk: Arc::new(Mutex::new(None)),
             write_gate: Arc::new(Mutex::new(())),
             cache: Arc::new(DbCache {
-                search: works::search::SearchCache::new(&filename, file_id),
+                search,
                 ..DbCache::default()
             }),
         };
         this.migrate().await?;
+        if !is_shared {
+            open_databases.record_wal(path);
+        }
+        drop(open_databases);
         this.load_caches().await?;
         this.reconcile_works().await?;
         // Connect the bulk writer only after migrations so it never caches a
@@ -504,10 +568,11 @@ impl VelvetDb {
     /// Acquire the writer gate before `conn`, so a foreground write waiting on
     /// an active bulk publish never holds `conn` and stalls foreground reads.
     /// Lock ordering: always `write_gate` -> `conn` (or `write_gate` -> `bulk`).
-    pub(crate) async fn lock_write_conn(&self) -> Result<WriteConn<'_>> {
-        let _gate = self.write_gate.clone().lock_owned().await;
-        let conn = self.lock_conn().await?;
-        Ok(WriteConn { _gate, conn })
+    pub(crate) async fn lock_write_conn(&self) -> Result<WriteConn> {
+        let gate = self.write_gate.clone().lock_owned().await;
+        let conn = self.conn.clone().lock_owned().await;
+        self.recover_if_abandoned(&conn).await?;
+        Ok(WriteConn(Some((gate, conn))))
     }
 
     /// Run `write` inside one `BEGIN IMMEDIATE` transaction on the foreground
@@ -591,16 +656,21 @@ impl VelvetDb {
     /// left behind (a dropped request future can stop between any two
     /// awaits): an open transaction is rolled back, and a COMMIT whose cache
     /// publish never ran makes the caches reload from disk.
-    pub(crate) async fn lock_conn(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
+    pub(crate) async fn lock_conn(&self) -> Result<tokio::sync::MutexGuard<'_, LeasedConnection>> {
         let conn = self.conn.lock().await;
+        self.recover_if_abandoned(&conn).await?;
+        Ok(conn)
+    }
+
+    async fn recover_if_abandoned(&self, conn: &Connection) -> Result<()> {
         let dangling = !conn.is_autocommit().unwrap_or(true);
         if dangling || self.cache.publishing.load(AtomicOrdering::Acquire) {
             // On failure the marker (open transaction / publishing flag) stays,
             // so the next caller retries the repair instead of using a
             // connection that is mid-transaction or caches that are stale.
-            self.recover_cancelled_holder(&conn, dangling).await?;
+            self.recover_cancelled_holder(conn, dangling).await?;
         }
-        Ok(conn)
+        Ok(())
     }
 
     async fn recover_cancelled_holder(&self, conn: &Connection, dangling: bool) -> Result<()> {
@@ -642,7 +712,7 @@ impl VelvetDb {
     /// is detected by the next [`Self::lock_conn`].
     pub(crate) async fn commit_and_publish(
         &self,
-        conn: &WriteConn<'_>,
+        conn: &WriteConn,
         context: &'static str,
         publish: impl FnOnce(),
     ) -> Result<()> {
@@ -990,7 +1060,7 @@ impl VelvetDb {
 
     async fn import_adapter_watch_state_locked(
         &self,
-        conn: &WriteConn<'_>,
+        conn: &WriteConn,
         progress: &WatchProgress,
         dated: bool,
     ) -> Result<bool> {
@@ -1051,7 +1121,7 @@ impl VelvetDb {
     /// (per the authoritative progress cache) skip the transaction.
     pub(crate) async fn upsert_watch_progress_locked(
         &self,
-        conn: &WriteConn<'_>,
+        conn: &WriteConn,
         progress: &WatchProgress,
     ) -> Result<u64> {
         viewer::writable(conn, &viewer::current()).await?;
@@ -4974,7 +5044,7 @@ async fn run_write_tx<T>(
     }
 }
 
-async fn connect_bulk(db: &turso::Database) -> Result<Connection> {
+async fn connect_bulk(db: &Leased<turso::Database>) -> Result<LeasedConnection> {
     let bulk = db
         .connect()
         .context("failed to connect bulk Turso connection")?;
@@ -4990,7 +5060,7 @@ async fn connect_bulk(db: &turso::Database) -> Result<Connection> {
 /// so the write lock is released promptly and nobody reuses a dirty connection.
 struct BulkTxGuard(
     Option<(
-        tokio::sync::OwnedMutexGuard<Option<Connection>>,
+        tokio::sync::OwnedMutexGuard<Option<LeasedConnection>>,
         tokio::sync::OwnedMutexGuard<()>,
     )>,
 );
@@ -5191,6 +5261,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    use turso::Builder;
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -8732,6 +8803,181 @@ mod tests {
         // Negative / overflow user_version is also rejected.
         assert!(check_schema_epoch(-1, None).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Name, bytes and modification time of every file in `dir`.
+    fn dir_state(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>, std::time::SystemTime)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name(),
+                    std::fs::read(entry.path()).unwrap(),
+                    entry.metadata().unwrap().modified().unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The refusal comes before the engine opens the file: not a byte, a
+    /// timestamp or a sidecar changes, wherever the newer stamp is stored.
+    #[tokio::test]
+    async fn refusing_a_newer_database_leaves_every_file_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-refuse-untouched-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("velvet.db");
+        let wal = append_os_suffix(&path, "-wal");
+        let newer = ((SCHEMA_EPOCH + 1) << 16) | 7;
+        drop(VelvetDb::open(&path).await.unwrap());
+        let set_stamp = async |checkpoint: bool| {
+            let raw = Builder::new_local(path.to_str().unwrap())
+                .build()
+                .await
+                .unwrap();
+            let conn = raw.connect().unwrap();
+            conn.execute(format!("PRAGMA user_version = {newer}"), ())
+                .await
+                .unwrap();
+            if checkpoint {
+                run_pragma(&conn, "PRAGMA wal_checkpoint(TRUNCATE)")
+                    .await
+                    .unwrap();
+            }
+        };
+        let refused = async || {
+            let before = dir_state(&dir);
+            assert_eq!(
+                stamp::open_databases().await.user_version(&path),
+                Some(newer)
+            );
+            let err = VelvetDb::open(&path).await.err().expect("must refuse");
+            assert!(err.to_string().contains("is newer than"), "{err}");
+            assert!(dir_state(&dir) == before, "a refused open changed a file");
+        };
+
+        // As the engine leaves it: only the WAL knows the newer stamp.
+        set_stamp(false).await;
+        let main = std::fs::read(&path).unwrap();
+        assert_ne!(main[60..64], (newer as u32).to_be_bytes());
+        refused().await;
+
+        // A torn write after the last commit does not hide it.
+        let mut torn = std::fs::read(&wal).unwrap();
+        let clean = torn.clone();
+        torn.extend_from_slice(&clean[32..32 + 3000]);
+        std::fs::write(&wal, &torn).unwrap();
+        refused().await;
+
+        // Fully checkpointed, and no sidecar that an open could reuse.
+        set_stamp(true).await;
+        std::fs::remove_file(&wal).unwrap();
+        let main = std::fs::read(&path).unwrap();
+        assert_eq!(main[60..64], (newer as u32).to_be_bytes());
+        refused().await;
+        assert!(!wal.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stamp read from the files is the one the engine reports, and a
+    /// commit whose frames are damaged does not count (as in recovery).
+    #[tokio::test]
+    async fn stamp_read_from_the_files_is_the_last_valid_commit() {
+        let dir =
+            std::env::temp_dir().join(format!("velvet-db-stamp-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("velvet.db");
+        let wal = append_os_suffix(&path, "-wal");
+        assert_eq!(stamp::open_databases().await.user_version(&path), None);
+        std::fs::write(&path, b"not a database").unwrap();
+        assert_eq!(stamp::open_databases().await.user_version(&path), None);
+        std::fs::remove_file(&path).unwrap();
+
+        let engine = async || {
+            let raw = Builder::new_local(path.to_str().unwrap())
+                .build()
+                .await
+                .unwrap();
+            let conn = raw.connect().unwrap();
+            read_integer_pragma(&conn, "PRAGMA user_version")
+                .await
+                .unwrap()
+        };
+        drop(VelvetDb::open(&path).await.unwrap());
+        let migrated = engine().await;
+        assert_eq!(migrated >> 16, SCHEMA_EPOCH);
+        assert_eq!(
+            stamp::open_databases().await.user_version(&path),
+            Some(migrated)
+        );
+
+        let raw = Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = raw.connect().unwrap();
+        conn.execute("PRAGMA user_version = -5", ()).await.unwrap();
+        drop(conn);
+        drop(raw);
+        assert_eq!(engine().await, -5);
+        assert_eq!(stamp::open_databases().await.user_version(&path), Some(-5));
+
+        // Damage the last frame: both fall back to the commit before it.
+        let mut bytes = std::fs::read(&wal).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&wal, &bytes).unwrap();
+        assert_eq!(
+            stamp::open_databases().await.user_version(&path),
+            Some(migrated)
+        );
+        assert_eq!(engine().await, migrated);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A foreground write dropped inside its transaction gives the write lock
+    /// back by itself. The bulk connection never goes through `lock_conn`, so
+    /// before `WriteConn` rolled back it waited out its busy timeout.
+    #[tokio::test]
+    async fn a_cancelled_foreground_write_does_not_block_a_bulk_publish() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-cancelled-write-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = VelvetDb::open(dir.join("velvet.db")).await.unwrap();
+        let insert = "INSERT INTO brain_kv (key, value, updated_at) VALUES (?1, 'x', 'now')";
+        let (entered, inside) = tokio::sync::oneshot::channel();
+        let cancelled = db.write_tx("cancelled", async |conn| {
+            conn.execute(insert, ("ghost",)).await?;
+            let _ = entered.send(());
+            std::future::pending::<Result<()>>().await
+        });
+        tokio::select! {
+            _ = cancelled => unreachable!("the write never finishes"),
+            entered = inside => entered.unwrap(),
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            db.bulk_write_tx("bulk", async |conn| {
+                conn.execute(insert, ("bulk",)).await?;
+                Ok(())
+            }),
+        )
+        .await
+        .expect("the abandoned transaction still holds the write lock")
+        .unwrap();
+        assert_eq!(db.kv_get("ghost").await.unwrap(), None);
+        assert_eq!(db.kv_get("bulk").await.unwrap().as_deref(), Some("x"));
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3699,6 +3699,7 @@ dependencies = [
  "chrono",
  "data-encoding",
  "getrandom 0.4.3",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
@@ -3765,7 +3766,6 @@ dependencies = [
 name = "velvet-ranker"
 version = "0.7.0"
 dependencies = [
- "cc",
  "velvet-proto",
 ]
 
