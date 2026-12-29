@@ -8310,7 +8310,10 @@
         $("browse-retry").hidden = true;
         return;
       }
-      setText($("browse-status"), append ? "Couldn’t load more titles." : "Couldn’t reach your Velvet Brain for this shelf.");
+      // The Brain answered, but the list's source did not: say that, instead of blaming the connection.
+      const sourceDown = error?.status === 502 && error.code === "UPSTREAM_ERROR";
+      setText($("browse-status"), append ? "Couldn’t load more titles."
+        : sourceDown ? "This list isn’t available right now." : "Couldn’t reach your Velvet Brain for this shelf.");
       $("browse-retry").hidden = false;
       $("browse-retry").onclick = () => {
         haptic();

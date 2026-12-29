@@ -2445,6 +2445,18 @@ test("clearing search also clears its Entity Hops", async () => {
   assert.equal(remote.elementById("search-hops").hidden, true);
 });
 
+test("a list whose source is down says so; a Brain that cannot be reached keeps its own message", async () => {
+  let reply = () => w3aJsonReply({ error: "list source failed", code: "UPSTREAM_ERROR" }, { status: 502 });
+  const remote = loadRemoteHelpers({ fetchImpl: () => reply() });
+  await remote.api.loadFeed("trakt_watched_movies");
+  assert.equal(remote.elementById("browse-status").textContent, "This list isn’t available right now.");
+  assert.equal(remote.elementById("browse-retry").hidden, false);
+  // A proxy's bare 502 means the Brain itself did not answer.
+  reply = () => w3aJsonReply({}, { status: 502 });
+  await remote.api.loadFeed("trakt_watched_movies");
+  assert.equal(remote.elementById("browse-status").textContent, "Couldn’t reach your Velvet Brain for this shelf.");
+});
+
 test("a tight Ends Before budget with no fits shows the calm Tonight copy and Under 95", async () => {
   const remote = loadRemoteHelpers({ fetchImpl: () => w3aJsonReply({ items: [], has_more: false }) });
   remote.api.renderShelfGroups(remote.api.shelfGroupsFor("movies", [
