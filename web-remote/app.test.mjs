@@ -10818,6 +10818,18 @@ test("Preferences parity: Hide watched filters Browse walls but keeps History/Sa
   assert.equal(api.hideWatched, false);
 });
 
+test("Mode bar keeps a thin 2px selection indicator at every viewport size", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [...css.matchAll(/\.modebar::before\s*\{([^}]*)\}/g)];
+  assert.ok(rules.length > 0, "Mode bar selection indicator must exist");
+  assert.match(rules[0][1], /(?:^|;)\s*height:\s*2px\s*;/);
+  for (const [, body] of rules) {
+    for (const [, height] of body.matchAll(/(?:^|;)\s*height:\s*([^;]+);/g)) {
+      assert.equal(height.trim(), "2px", "Responsive styles must not stretch the selection indicator over the active tab");
+    }
+  }
+});
+
 test("Interface Lineage sweep: one-felt discipline, edge-to-edge pad, precision seek ruler, tuning band, and expanding swatch book", () => {
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
   const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
