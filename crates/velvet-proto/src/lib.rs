@@ -134,7 +134,8 @@ pub mod net {
                     || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // Discard-only (100::/64)
                     || (seg[0] == 0x2001 && seg[1] == 0x0000) // Teredo tunneling (2001::/32)
                     || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // Benchmarking (2001:2::/48)
-                    || (seg[0] == 0x2001 && seg[1] == 0x0db8)) // Documentation (2001:db8::/32)
+                    || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation (2001:db8::/32)
+                    || (seg[0] == 0x3fff && seg[1] < 0x1000)) // Documentation (3fff::/20, RFC 9637)
             }
         }
     }
@@ -535,6 +536,28 @@ pub struct DeviceProfile {
     /// Containers the client plays natively (`mp4`, `mkv`, `hls_fmp4`, `webm`, ...).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub containers: Vec<String>,
+}
+
+/// A TV's profile with its overrides applied, as `POST /api/v1/devices/register` returns it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveDeviceProfile {
+    #[serde(flatten)]
+    pub profile: DeviceProfile,
+    /// The explicit `supports_dolby_vision` override, which the profile alone cannot show when it
+    /// matches what the TV reported. Always sent, `null` for no override: a missing key tells the
+    /// TV that this Brain is too old to say.
+    #[serde(default)]
+    pub dolby_vision_override: Option<bool>,
+}
+
+impl From<DeviceProfile> for EffectiveDeviceProfile {
+    /// A profile without overrides.
+    fn from(profile: DeviceProfile) -> Self {
+        Self {
+            profile,
+            dolby_vision_override: None,
+        }
+    }
 }
 
 /// What kind of screen a [`DeviceProfile`] describes.
@@ -1136,6 +1159,9 @@ pub struct ConnectedDeviceSummary {
     pub telemetry: Option<DeviceTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<DeviceProfile>,
+    /// See [`EffectiveDeviceProfile::dolby_vision_override`].
+    #[serde(default)]
+    pub dolby_vision_override: Option<bool>,
     /// Room revision: bumped whenever the playing item, its `playback_id` or the
     /// screen changes. Plans pin it as a precondition (`409` when it moved).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -2074,6 +2100,27 @@ mod tests {
                 !net::is_public_ip(ip),
                 "expected non-public transition IP: {addr}"
             );
+        }
+        // RFC 9637 documentation: exactly 3fff::/20, and not its neighbours.
+        for (addr, public) in [
+            ("3ffe:ffff::1", true),
+            ("3fff::", false),
+            ("3fff::1", false),
+            ("3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff", false),
+            ("3fff:1000::", true),
+        ] {
+            assert_eq!(net::is_public_ip(addr.parse().unwrap()), public, "{addr}");
+        }
+        // An IPv4-mapped address connects to the IPv4 address inside it, so
+        // it must never be judged differently from that address.
+        for addr in vectors.public.iter().chain(&vectors.non_public) {
+            if let IpAddr::V4(v4) = addr.parse().unwrap() {
+                assert_eq!(
+                    net::is_public_ip(IpAddr::V6(v4.to_ipv6_mapped())),
+                    net::is_public_ip(IpAddr::V4(v4)),
+                    "::ffff:{addr}"
+                );
+            }
         }
     }
 

@@ -479,7 +479,7 @@ impl wit_http::Host for PluginState {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => {
                 self.call.meter.fail(FetchFailure::Transport);
-                return Err(policy::redact_str(&e, needles));
+                return Err(policy::redact_string(e, needles, &self.ctx.secret_values));
             }
             Err(_) => {
                 self.call.meter.fail(FetchFailure::Timeout);
@@ -508,14 +508,8 @@ impl wit_http::Host for PluginState {
                 .headers
                 .into_iter()
                 .map(|(name, value)| wit_http::Header {
-                    name: policy::redact_encoded_string(
-                        policy::redact_string(name, needles),
-                        encoded,
-                    ),
-                    value: policy::redact_encoded_string(
-                        policy::redact_string(value, needles),
-                        encoded,
-                    ),
+                    name: policy::redact_string(name, needles, encoded),
+                    value: policy::redact_string(value, needles, encoded),
                 })
                 .collect(),
             body,
@@ -1033,8 +1027,9 @@ impl Inner {
 
     fn redact_error(&self, text: String) -> String {
         let ctx = self.context();
-        cap_str(policy::redact_encoded_string(
-            policy::redact_string(text, &ctx.redactions),
+        cap_str(policy::redact_string(
+            text,
+            &ctx.redactions,
             &ctx.secret_values,
         ))
     }
@@ -5627,18 +5622,22 @@ fn scrub_raw(raw: &mut wit_types::RawStream, secrets: &[&Arc<HostContext>]) {
 
 /// Stream text a client sees (title, filename) without any spelling of a
 /// secret configured in `secrets` (literal, form-encoded, escaped).
+///
+/// One pass over all of them: while a credential rotates, the old and the new
+/// one can overlap in the text, and scrubbing the first would cut the second
+/// short and leave the rest of it behind.
 fn scrub_visible(text: String, secrets: &[&Arc<HostContext>]) -> String {
     let mut seen: Vec<&Arc<HostContext>> = Vec::new();
-    secrets.iter().fold(text, |text, ctx| {
-        if seen.iter().any(|s| Arc::ptr_eq(s, ctx)) {
-            return text;
+    for ctx in secrets {
+        if !seen.iter().any(|s| Arc::ptr_eq(s, ctx)) {
+            seen.push(ctx);
         }
-        seen.push(ctx);
-        policy::redact_encoded_string(
-            policy::redact_string(text, &ctx.redactions),
-            &ctx.secret_values,
-        )
-    })
+    }
+    let sets: Vec<policy::SecretSpellings> = seen
+        .iter()
+        .map(|ctx| (&ctx.redactions[..], &ctx.secret_values[..]))
+        .collect();
+    policy::redact_string_sets(text, &sets)
 }
 
 /// A lowercase BTIH: 40 hex characters, or 32 base32 characters.
@@ -5985,6 +5984,60 @@ fn fnv1a(s: &str) -> u64 {
 mod tests {
     use super::*;
 
+    /// During a rotation the request, addon and current snapshots each know
+    /// one credential. Where two overlap, scrubbing one snapshot at a time
+    /// left the tail of the second in the text.
+    #[test]
+    fn overlapping_secrets_of_different_snapshots_leave_no_fragment() {
+        let snapshot = |key: &str| {
+            let secrets = SecretConfig {
+                realdebrid_api_key: Some(key.into()),
+                ..Default::default()
+            };
+            let redactions = policy::redaction_needles(&secrets);
+            let secret_values = policy::secret_values(&secrets);
+            Arc::new(HostContext {
+                secret_matcher: Arc::new(policy::SecretMatcher::new(&redactions, &secret_values)),
+                redactions,
+                secret_values,
+                secrets,
+                transport: Arc::new(ReqwestTransport::new().unwrap()),
+                generation: 1,
+                account_generation: 1,
+            })
+        };
+        let old = snapshot("OldKey-1234-Shared");
+        let addon = snapshot("Shared-Middle-Link");
+        let new = snapshot("Link-5678-NewKey");
+        for text in [
+            "x OldKey-1234-Shared-Middle-Link-5678-NewKey y",
+            "x OldKey%2D1234-Shared-Middle-Link-5678%2DNewKey y",
+            r"x \u004fldKey-1234-Shared%2dMiddle-Link-5678-NewKe\u0079 y",
+        ] {
+            for order in [
+                [&old, &addon, &new],
+                [&old, &new, &addon],
+                [&addon, &old, &new],
+                [&addon, &new, &old],
+                [&new, &old, &addon],
+                [&new, &addon, &old],
+            ] {
+                assert_eq!(
+                    scrub_visible(text.into(), &order),
+                    "x [redacted] y",
+                    "{text}"
+                );
+            }
+        }
+        // Repeating a snapshot changes nothing, and neither does clean text.
+        let twice = scrub_visible("OldKey-1234-Shared!".into(), &[&old, &old]);
+        assert_eq!(twice, "[redacted]!");
+        assert_eq!(
+            scrub_visible("a 100% clean".into(), &[&old, &new]),
+            "a 100% clean"
+        );
+    }
+
     /// A resolve's window starts once it holds a call slot: queueing behind
     /// busy guests never eats into the time its cleanup needs, and a slot
     /// that never frees is refused before the future runs (nothing sent).
@@ -6235,6 +6288,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Polls: a loaded machine can take far longer than two ticks to schedule the epoch thread.
+    fn wait_for_ticks(ticker: &EpochTicker, target: u64, why: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while ticker.ticks() < target {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{why} (ticks={}, want {target})",
+                ticker.ticks()
+            );
+            std::thread::sleep(EPOCH_TICK);
+        }
+    }
+
     #[test]
     fn epoch_ticker_parks_while_no_guest_call_is_active() {
         let (engine, _) = build_engine().unwrap();
@@ -6244,21 +6310,15 @@ mod tests {
         let guard = ticker.enter();
         let nested = ticker.enter();
         assert_eq!(ticker.active(), 2);
-        std::thread::sleep(Duration::from_millis(80));
-        assert!(
-            ticker.ticks() >= 2,
-            "active call must advance epochs (ticks={})",
-            ticker.ticks()
-        );
+        wait_for_ticks(&ticker, 2, "active call must advance epochs");
         drop(nested);
         drop(guard);
         assert_eq!(ticker.active(), 0);
-        std::thread::sleep(EPOCH_TICK * 3);
-        let parked_at = ticker.ticks();
-        std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(
-            ticker.ticks(),
-            parked_at,
+        // The tick already under way may still land, however late; a parked ticker adds no more.
+        let idle_at = ticker.ticks();
+        std::thread::sleep(EPOCH_TICK * 8);
+        assert!(
+            ticker.ticks() <= idle_at + 1,
             "ticker must park again once idle"
         );
         ticker.stop();
@@ -6575,10 +6635,10 @@ mod tests {
         let ticker = live.inner.ticker.clone();
         let before = ticker.ticks();
         let active = ticker.enter();
-        std::thread::sleep(Duration::from_millis(80));
-        assert!(
-            ticker.ticks() >= before + 2,
-            "the live epoch thread must keep ticking"
+        wait_for_ticks(
+            &ticker,
+            before + 2,
+            "the live epoch thread must keep ticking",
         );
         drop(active);
         assert!(!ticker.state.lock().unwrap().stopped);

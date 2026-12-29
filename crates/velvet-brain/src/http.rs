@@ -42,10 +42,10 @@ use velvet_artwork::{
 use velvet_db::EnrolledRole;
 use velvet_plugins::{ResolvedPlayback, is_definitive_miss};
 use velvet_proto::{
-    ApiErrorBody, DeviceProfile, HistoryRemoveRequest, HistoryRemoveResponse,
-    HistoryRestoreRequest, HistoryRestoreResponse, MediaItem, MediaKind, RemoteEvent,
-    StreamCandidate, StreamResolveRequest, SubtitleSearchRequest, SubtitleSearchResponse,
-    TrailerResponse, WatchProgress,
+    ApiErrorBody, DeviceProfile, EffectiveDeviceProfile, HistoryRemoveRequest,
+    HistoryRemoveResponse, HistoryRestoreRequest, HistoryRestoreResponse, MediaItem, MediaKind,
+    RemoteEvent, StreamCandidate, StreamResolveRequest, SubtitleSearchRequest,
+    SubtitleSearchResponse, TrailerResponse, WatchProgress,
 };
 
 use crate::anime::{SingleFlight, enter_single_flight};
@@ -5367,7 +5367,7 @@ async fn register_device(
     State(state): State<Arc<BrainState>>,
     Extension(access): Extension<ClientAccess>,
     Json(profile): Json<DeviceProfile>,
-) -> Result<Json<DeviceProfile>, ApiError> {
+) -> Result<Json<EffectiveDeviceProfile>, ApiError> {
     if !crate::remote::valid_device_profile(&profile) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -7217,7 +7217,8 @@ mod tests {
             velvet_proto::SegmentSource::Chapter
         );
 
-        std::fs::remove_dir_all(dir).unwrap();
+        // The server still runs, and has the database open.
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     const ADDON_SECRET: &str = "eyJkZWJyaWRBcGlLZXkiOiJTRUNSRVQtUkQta2V5LTk5In0";
@@ -8524,7 +8525,7 @@ mod tests {
         assert_eq!(fallback.headers()[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(fallback.headers()[header::CACHE_CONTROL], "no-store");
         assert!(fallback.text().await.unwrap().contains("wordmark-svg"));
-        let asset = get("/remote/fonts/plus-jakarta-sans-variable.woff2")
+        let asset = get("/remote/fonts/plus-jakarta-sans-regular.woff2")
             .send()
             .await
             .unwrap();
@@ -8897,7 +8898,7 @@ mod tests {
                 .name,
             "Den"
         );
-        let (connection, _rx) = state.hub.connect().unwrap();
+        let (connection, mut rx) = state.hub.connect().unwrap();
         // Device state is accepted only from the socket that registered the ID.
         assert!(matches!(
             state
@@ -8906,6 +8907,40 @@ mod tests {
                 .unwrap(),
             DeviceRegistration::Registered(_)
         ));
+        // Patching supports_dolby_vision=false while online broadcasts the effective profile in
+        // device_list and leaves the stored base profile intact on disk.
+        let dv_off = client
+            .post(format!("{base}/api/v1/devices/tv-override/profile"))
+            .header(&ADMIN_HEADER, &state.admin_token)
+            .json(&json!({ "supports_dolby_vision": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dv_off.status(), StatusCode::OK);
+        let dv_off_profile: DeviceProfile = dv_off.json().await.unwrap();
+        assert!(!dv_off_profile.supports_dolby_vision);
+        let mut saw_dv_off_broadcast = false;
+        while let Ok(frame) = rx.try_recv() {
+            let payload: serde_json::Value = serde_json::from_str(&frame).unwrap();
+            if payload["type"] == "device_list"
+                && let Some(devices) = payload["devices"].as_array()
+                && devices.iter().any(|d| {
+                    d["device_id"] == "tv-override"
+                        && d["profile"]["supports_dolby_vision"] == false
+                })
+            {
+                saw_dv_off_broadcast = true;
+            }
+        }
+        assert!(
+            saw_dv_off_broadcast,
+            "online TV must receive supports_dolby_vision=false in live device_list broadcast"
+        );
+        let stored_base = state.db.get_device("tv-override").await.unwrap().unwrap();
+        assert!(
+            stored_base.supports_dolby_vision,
+            "override must not overwrite the TV's stored hardware base profile"
+        );
         let old: RemoteEvent = serde_json::from_value(json!({
             "type": "device_state", "device_id": "tv-override", "device_name": "From TV", "screen": "home", "now_playing": null
         })).unwrap();
@@ -8943,6 +8978,78 @@ mod tests {
         assert!(device.telemetry.as_ref().unwrap().updated_at.is_some());
         state.hub.disconnect(connection);
         assert!(!state.hub.list_devices()[0].online);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// On an HDR10 display a TV registers `supports_dolby_vision: false`, so an override to
+    /// `false` leaves the effective profile unchanged. The TV still has to see it.
+    #[tokio::test]
+    async fn device_profile_names_a_dolby_vision_override_that_matches_the_base() {
+        let (base, state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let mut profile = DeviceProfile::fire_tv_aftdct31("tv-hdr10");
+        profile.supports_dolby_vision = false;
+        // `Some(Null)` is "no override"; `None` would be a Brain too old to say.
+        let register = || async {
+            let reply: serde_json::Value = client
+                .post(format!("{base}/api/v1/devices/register"))
+                .json(&profile)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(reply["device_id"], "tv-hdr10");
+            assert_eq!(reply["supports_dolby_vision"], false);
+            reply.get("dolby_vision_override").cloned()
+        };
+        let listed = || {
+            let rows = serde_json::to_value(state.hub.list_devices()).unwrap();
+            assert_eq!(rows[0]["profile"]["supports_dolby_vision"], false);
+            rows[0].get("dolby_vision_override").cloned()
+        };
+        assert_eq!(register().await, Some(json!(null)));
+        assert_eq!(listed(), Some(json!(null)));
+
+        let patch = |body: serde_json::Value| {
+            client
+                .post(format!("{base}/api/v1/devices/tv-hdr10/profile"))
+                .header(&ADMIN_HEADER, &state.admin_token)
+                .json(&body)
+                .send()
+        };
+        // Overriding something else says nothing about Dolby Vision.
+        assert_eq!(
+            patch(json!({ "name": "Den" })).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(listed(), Some(json!(null)));
+
+        let (socket, mut rx) = state.hub.connect().unwrap();
+        state
+            .register_device(profile.clone(), Some(socket), &ClientAccess::OpenLan)
+            .await
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+        let off = json!({ "supports_dolby_vision": false });
+        assert_eq!(patch(off).await.unwrap().status(), StatusCode::OK);
+        let frame: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["type"], "device_list");
+        assert_eq!(frame["devices"][0]["dolby_vision_override"], false);
+        // The TV is online here, then offline: both ways of answering `register` name it.
+        assert_eq!(register().await, Some(json!(false)));
+        state.hub.disconnect(socket);
+        assert_eq!(register().await, Some(json!(false)));
+
+        // A restarted Brain reads it back from disk.
+        assert!(state.hub.remove_offline_device("tv-hdr10"));
+        state.initialize().await.unwrap();
+        assert_eq!(listed(), Some(json!(false)));
+
+        // Forgetting the TV drops its overrides.
+        state.remove_offline_device("tv-hdr10").await.unwrap();
+        assert_eq!(register().await, Some(json!(null)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -11238,7 +11345,7 @@ mod tests {
         // Fonts/icons: immutable for a year, fonts never re-compressed.
         let font = raw
             .get(format!(
-                "{base}/remote/fonts/plus-jakarta-sans-variable.woff2"
+                "{base}/remote/fonts/plus-jakarta-sans-regular.woff2"
             ))
             .header(header::ACCEPT_ENCODING, "gzip")
             .send()
@@ -11906,6 +12013,9 @@ mod tests {
         let pushed: serde_json::Value = serde_json::from_str(&next_text(&mut tv).await).unwrap();
         assert_eq!(pushed["type"], "household_prefs");
         assert_eq!(pushed["lights_out_mins"], 1350);
+        let registered: serde_json::Value =
+            serde_json::from_str(&next_text(&mut tv).await).unwrap();
+        assert_eq!(registered["type"], "device_registered");
         assert!(next_text(&mut tv).await.contains("\"online\":true"));
 
         // A later change reaches both.
@@ -12147,10 +12257,17 @@ mod tests {
             html.contains("wordmark-svg"),
             "wordmark-svg missing from index.html"
         );
-        assert!(
-            html.contains("fonts/plus-jakarta-sans-variable.woff2"),
-            "Plus Jakarta Sans preload missing"
-        );
+        for preload in [
+            "plus-jakarta-sans-regular.woff2",
+            "plus-jakarta-sans-semibold.woff2",
+            "fraunces-soft-semibold.woff2",
+            "jetbrains-mono-medium.woff2",
+        ] {
+            assert!(
+                html.contains(&format!(r#"rel="preload" href="fonts/{preload}""#)),
+                "{preload} preload missing"
+            );
+        }
         assert!(
             !html.contains("newsreader-regular.woff2"),
             "retired Newsreader preload still in index.html"
@@ -12179,10 +12296,16 @@ mod tests {
         // Self-hosted v3 OFL font payload budgets and license files.
         let fonts_dir = web_dir.join("fonts");
         for (file, max_kb) in [
-            ("fraunces-variable.woff2", 48),
-            ("plus-jakarta-sans-variable.woff2", 48),
-            ("jetbrains-mono-variable.woff2", 48),
+            ("fraunces-soft-semibold.woff2", 24),
+            ("plus-jakarta-sans-regular.woff2", 16),
+            ("plus-jakarta-sans-semibold.woff2", 16),
+            ("plus-jakarta-sans-bold.woff2", 16),
+            ("jetbrains-mono-medium.woff2", 24),
         ] {
+            assert!(
+                css.contains(&format!("fonts/{file}")),
+                "{file} is not loaded by styles.css"
+            );
             let size = std::fs::metadata(fonts_dir.join(file)).expect(file).len();
             assert!(
                 size > 0 && size < max_kb * 1024,
