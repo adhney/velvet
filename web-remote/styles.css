@@ -243,11 +243,6 @@ button {
     calc(env(safe-area-inset-bottom, 0px) + var(--modebar) + 14px)
     calc(env(safe-area-inset-left, 0px) + 16px);
 }
-@media (min-height: 600px) and (max-width: 899px) {
-  .app[data-mode="remote"]:not([data-here="true"]) {
-    height: 100dvh;
-  }
-}
 
 .top { display: flex; align-items: center; gap: 6px; }
 .top-actions { display: flex; align-items: center; gap: 2px; flex: 0 1 auto; min-width: 0; }
@@ -829,9 +824,10 @@ button {
 }
 
 /* ---------- Thumb zone ---------- */
+/* .app is at least one screen tall, so this zone takes exactly what the cards above leave.
+   When even its smallest size does not fit, the page grows and scrolls: nothing hides under the mode bar. */
 .thumb-zone {
-  flex: 1 1 auto;
-  min-height: 0;
+  flex: 1 1 0;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -903,8 +899,8 @@ button {
 
 .nav-deck {
   width: 100%;
-  flex: 1 1 200px;
-  min-height: 144px;
+  flex: 1 1 0;
+  min-height: 96px;
   max-height: 248px;
   container-type: size;
   display: grid;
@@ -931,8 +927,8 @@ button {
   position: relative;
   width: var(--dpad);
   height: var(--dpad);
-  width: clamp(144px, min(100cqw, 100cqh), 248px);
-  height: clamp(144px, min(100cqw, 100cqh), 248px);
+  width: clamp(96px, min(100cqw, 100cqh), 248px);
+  height: clamp(96px, min(100cqw, 100cqh), 248px);
   border-radius: 50%;
   background: var(--control);
   box-shadow: 0 0 0 1px var(--hairline);
@@ -1015,8 +1011,6 @@ button {
 .thumb-zone:has(#velvet-pad:not([hidden])) .pad-bar { display: none; }
 .thumb-zone[data-pad-mode="velvet"] .nav-deck,
 .thumb-zone:has(#velvet-pad:not([hidden])) .nav-deck {
-  flex: 1 1 auto;
-  min-height: 156px;
   max-height: none;
   width: calc(100% + 32px);
   margin-inline: -16px;
@@ -1025,9 +1019,8 @@ button {
 .velvet-pad {
   position: relative;
   width: 100%;
-  height: 100%;
+  align-self: stretch;
   min-height: 0;
-  max-height: none;
   border-radius: 22px 22px 0 0;
   overflow: hidden;
   background-color: var(--dye-with);
@@ -1188,8 +1181,6 @@ button {
   .app { gap: 8px; }
   .now-live { padding: 10px 10px 9px; }
   .now-art { width: 38px; height: 57px; }
-  .nav-deck { min-height: 132px; max-height: 224px; }
-  .velvet-pad { min-height: 132px; max-height: 224px; }
   .key { min-height: 48px; }
 }
 
@@ -3689,7 +3680,7 @@ button {
   .setup-banner-detail { display: none; }
   .modebar { padding-top: 4px; padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 4px); }
   .modebar [role="tab"] { min-height: 44px; }
-  .app { gap: 8px; }
+  .app { gap: 8px; padding-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--modebar) + 8px); }
   .now-art { width: 38px; height: 57px; }
   .scrub { height: 28px; margin-top: 0; }
   .times { margin-bottom: 6px; }
@@ -3701,6 +3692,14 @@ button {
   .hint { display: none; }
   .key { min-height: 48px; }
   .wedge .icon { width: 26px; height: 26px; }
+}
+
+/* Phone browsers with their bars showing: the pad keeps the height. The D-Pad / Velvet Pad switch stays in Settings. */
+@media (max-height: 600px) {
+  .app[data-mode="remote"]:not([data-here="true"]) { gap: 6px; }
+  .now-next { margin-top: 4px; padding-block: 6px; }
+  .thumb-zone { gap: 6px; }
+  .pad-bar { display: none; }
 }
 
 /* iPhone SE class: stream-format badges yield so Back/Home/Trailer stay above the mode bar. */
@@ -3761,8 +3760,17 @@ button {
   }
   .top, .setup-banner, .devices, .now { grid-column: 1; }
   .now { align-self: start; }
-  /* Pinned to the top: if column 1 runs taller than the screen, the keys stay put above the bar. */
-  .thumb-zone { grid-column: 2; grid-row: 1 / span 4; margin-top: 0; justify-content: flex-start; align-self: start; }
+  /* Pinned to the top and one screen tall: if column 1 runs taller, the keys stay put above the bar. */
+  .thumb-zone {
+    grid-column: 2;
+    grid-row: 1 / span 4;
+    align-self: start;
+    height: calc(100dvh - var(--modebar) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 16px);
+    margin-top: 0;
+  }
+  .app[data-mode="remote"]:not([data-here="true"]) .now-live { padding: 6px 10px 4px; }
+  .app[data-mode="remote"]:not([data-here="true"]) .times { margin-bottom: 2px; }
+  .app[data-mode="remote"]:not([data-here="true"]) .now-next { margin-top: 2px; padding-block: 4px; }
   .transport { gap: 4px; }
   .round-button, .round-button.primary { height: 44px; }
   .chip-button { min-width: 44px; min-height: 44px; padding: 0 6px; }
