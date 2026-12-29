@@ -12224,3 +12224,63 @@ test("Setup addon cards render server catalog choices and save toggles", async (
   assert.deepEqual(posts().at(-1), { id: "anime-kitsu", catalogs: ["anime:top"], validate: false });
   assert.equal(box("anime:top").checked, true);
 });
+
+test("Browse keeps addon anime shelves after the native ones and picks up shelves warmed later", async () => {
+  const shelf = (id, section) => ({ id, label: id, group: "list", section });
+  const native = shelf("anime_season", "anime");
+  const addonAnime = shelf("addoncat:lists:anime:top", "anime");
+  let main = [shelf("trending_movies", "movies"), shelf("anime_legacy", "anime"), addonAnime];
+  let anime = [native];
+  let offline = false;
+  let feeds = 0;
+  const remote = loadRemoteHelpers({
+    fetchImpl: async (url) => {
+      const { pathname } = new URL(url, "http://127.0.0.1:7420");
+      if (offline) throw new TypeError("offline");
+      if (pathname === "/api/v1/discovery") return jsonReply(200, { categories: main });
+      if (pathname === "/api/v1/anime/discovery") return anime ? jsonReply(200, { categories: anime }) : jsonReply(404, {});
+      if (pathname.startsWith("/api/v1/feed/")) {
+        feeds += 1;
+        return jsonReply(200, { items: [], has_more: false });
+      }
+      return jsonReply(404, {});
+    },
+  });
+  const { api } = remote;
+  const revisit = async () => {
+    api.setMode("remote");
+    api.setMode("browse");
+    await settle(20);
+  };
+  const animeShelves = () => [...api.browseView().shelves].filter((id) => /anime/.test(id));
+
+  api.setMode("browse");
+  await settle(20);
+  assert.deepEqual(animeShelves(), ["anime_season", "addoncat:lists:anime:top"]);
+
+  // The Brain's own anime catalog lists the shelf too: still one entry.
+  anime = [native, addonAnime];
+  api.invalidateBrowseShelves();
+  await settle(20);
+  assert.deepEqual(animeShelves(), ["anime_season", "addoncat:lists:anime:top"]);
+
+  // Nothing new, or no answer, on the next visit: the shelves stay as they are.
+  const loaded = feeds;
+  await revisit();
+  offline = true;
+  await revisit();
+  offline = false;
+  assert.equal(feeds, loaded, "an unchanged catalog must not reload the open shelf");
+  assert.deepEqual(animeShelves(), ["anime_season", "addoncat:lists:anime:top"]);
+
+  // A catalog the Brain read after the first load shows up without a page reload.
+  main = [...main, shelf("addoncat:lists:movie:popular", "movies")];
+  await revisit();
+  assert.ok([...api.browseView().shelves].includes("addoncat:lists:movie:popular"));
+
+  // No anime discovery at all: the main catalog's anime shelves stand in.
+  anime = null;
+  api.invalidateBrowseShelves();
+  await settle(20);
+  assert.deepEqual(animeShelves(), ["anime_legacy", "addoncat:lists:anime:top"]);
+});

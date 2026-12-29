@@ -1890,6 +1890,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anime_discovery_keeps_enabled_addon_anime_shelves() {
+        let (addon, _) = catalog_addon().await;
+        let secrets = catalog_addon_secrets(format!("{addon}/title/manifest.json"));
+        let (base, state, dir) = test_server(vec![], secrets).await;
+        wait_for_addon_shelves(&state).await;
+        let discovery = async || {
+            let resp = reqwest::get(format!("{base}/api/v1/anime/discovery"))
+                .await
+                .unwrap();
+            let cache = resp.headers().get("cache-control").cloned();
+            (cache, resp.json::<DiscoveryCatalog>().await.unwrap())
+        };
+
+        // Clients keep the base discovery's anime shelves while this is empty.
+        assert!(discovery().await.1.categories.is_empty());
+
+        state
+            .db
+            .create_work(&velvet_proto::WorkRecord::new(
+                velvet_proto::EntityKind::Series,
+                velvet_proto::WorkDomain::Anime,
+                "Example Anime",
+            ))
+            .await
+            .unwrap();
+        let (cache, catalog) = discovery().await;
+        assert_eq!(cache.unwrap(), "private, no-store");
+        assert!(catalog.categories.iter().any(|c| c.id == "trending_anime"));
+        let addon_shelves: Vec<_> = catalog
+            .categories
+            .iter()
+            .filter(|c| c.id.starts_with("addoncat:"))
+            .map(|c| (c.id.as_str(), c.section.as_str()))
+            .collect();
+        assert_eq!(
+            addon_shelves,
+            [("addoncat:shelves:anime:trending", "anime")],
+            "only the enabled anime catalog belongs here"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn viewers_without_external_sources_never_reach_addon_catalogs() {
         let (addon, hits) = catalog_addon().await;
         let secrets = catalog_addon_secrets(format!("{addon}/title/manifest.json"));

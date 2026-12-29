@@ -1458,7 +1458,9 @@ async fn media_connections(
 async fn anime_discovery(State(state): State<Arc<BrainState>>) -> Result<Response, ApiError> {
     let mut catalog = crate::anime::anime_discovery_catalog(&state).await;
     if !catalog.categories.is_empty()
-        && (state.has_local_libraries() || state.adapters.has_enabled_adapters())
+        && (state.has_local_libraries()
+            || state.adapters.has_enabled_adapters()
+            || state.plugins.has_addons())
     {
         let profile = state.content_profile().await?;
         if let Some(summary) = crate::library::discovery_summary(&state, &profile).await
@@ -1468,6 +1470,10 @@ async fn anime_discovery(State(state): State<Arc<BrainState>>) -> Result<Respons
         {
             catalog.categories.insert(0, cat);
         }
+        let shelves = crate::series::addon_shelves(&state, &profile).await;
+        catalog
+            .categories
+            .extend(shelves.into_iter().filter(|c| c.section == "anime"));
         return Ok((
             [(header::CACHE_CONTROL, "private, no-store")],
             Json(catalog),

@@ -7748,7 +7748,11 @@
       syncBrowseSectionThumb();
       window.scrollTo?.(0, browse.scrollY || 0);
       if (!browse.loaded) loadBrowse();
-      else loadContinue();
+      else {
+        loadContinue();
+        // Addon shelves are read in the background after a Brain start, so ask again.
+        if (browse.categories.length) loadBrowse({ recheck: true });
+      }
     } else window.scrollTo?.(0, 0);
   }
 
@@ -7795,12 +7799,35 @@
     }
   });
 
-  async function loadBrowse() {
+  /**
+   * Anime discovery replaces the main catalog's anime shelves but keeps its
+   * addon shelves. While it is unavailable, the main catalog's shelves stand in.
+   */
+  function animeCategoriesFrom(main, anime) {
+    const legacy = Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section === "anime") : [];
+    if (!Array.isArray(anime?.categories)) return legacy;
+    const listed = new Set(anime.categories.map((c) => c?.id));
+    return [
+      ...anime.categories,
+      ...legacy.filter((c) => typeof c.id === "string" && c.id.startsWith("addoncat:") && !listed.has(c.id)),
+    ];
+  }
+
+  /** Addon shelves changed: rebuild Browse now, or on the next visit. */
+  function invalidateBrowseShelves() {
+    browse.loaded = false;
+    if (app.dataset.mode === "browse") loadBrowse();
+  }
+
+  /** Load the shelves. A `recheck` keeps the shown ones unless Discovery really changed. */
+  async function loadBrowse({ recheck = false } = {}) {
     // Set now so a tab hop can't start a second load; reset below on failure.
     browse.loaded = true;
     const epoch = profiles.epoch;
-    loadContinue();
-    setText($("browse-status"), "Gathering titles…");
+    if (!recheck) {
+      loadContinue();
+      setText($("browse-status"), "Gathering titles…");
+    }
     try {
       const wrestlingGen = wrestling.gen;
       const [main, anime, ring] = await Promise.all([
@@ -7812,14 +7839,11 @@
       if (epoch !== profiles.epoch) return;
       const categories = [
         ...(Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section !== "anime" && c?.section !== "wrestling") : []),
-        ...(Array.isArray(anime?.categories) ? anime.categories : []),
+        ...animeCategoriesFrom(main, anime),
         // A flag change mid-load already (re)fetched the Wrestling shelves: keep those.
         ...(!wrestling.enabled ? [] : wrestlingGen === wrestling.gen ? wrestlingCategoriesFrom(ring) : browse.categories.filter((c) => c?.section === "wrestling")),
       ];
-      // Anime discovery unavailable: fall back to the legacy catalog's anime shelves.
-      if (!Array.isArray(anime?.categories) && Array.isArray(main?.categories)) {
-        categories.push(...main.categories.filter((c) => c?.section === "anime"));
-      }
+      if (recheck && (!main || !anime || JSON.stringify(categories) === JSON.stringify(browse.categories))) return;
       browse.categories = categories;
       const libRaw = main?.library;
       const libEnabled = libRaw?.enabled === true;
@@ -7836,7 +7860,7 @@
         browse.section = "library";
       }
     } catch {
-      if (epoch !== profiles.epoch) return;
+      if (epoch !== profiles.epoch || recheck) return;
       browse.categories = [];
       browse.library = { enabled: false, libraryOnly: false, sections: [] };
       const libBtn = $("browse-section-library");
@@ -8232,7 +8256,8 @@
     selectSection,
     syncBrowseSectionThumb,
     wrestlingView: () => ({ enabled: wrestling.enabled, rev: wrestling.rev, known: wrestling.known }),
-    browseView: () => ({ section: browse.section, loaded: browse.loaded, sections: [...new Set(browse.categories.map((c) => c.section))] }),
+    browseView: () => ({ section: browse.section, loaded: browse.loaded, sections: [...new Set(browse.categories.map((c) => c.section))], shelves: browse.categories.map((c) => c.id) }),
+    invalidateBrowseShelves,
   };
 
   async function loadFeed(feed, { append = false, reconnect = false } = {}) {

@@ -1786,7 +1786,7 @@ class MainActivity :
         brain.fetchDiscovery { result ->
             if (checkGen != discoveryCheckGeneration) return@fetchDiscovery
             result.onSuccess { (raw, catalog) ->
-                val baseCategories = catalog.optJSONArray("categories") ?: return@onSuccess
+                if (catalog.optJSONArray("categories") == null) return@onSuccess
                 // A reconnect re-checks the catalog (TMDb may have been added or removed, which
                 // decides the Studios / Networks tabs) but leaves an unchanged one alone, so the
                 // promoted tabs never flicker and any in-flight/retrying Anime discovery merge
@@ -1796,12 +1796,7 @@ class MainActivity :
                     // retries; restart the anime merge only if `connect()` interrupted it.
                     if (animeDiscoveryInterrupted) {
                         animeDiscoveryInterrupted = false
-                        fetchAndMergeAnimeDiscovery(
-                            catalogDiscoveryGeneration,
-                            catalog,
-                            baseCategories,
-                            allowRetry = true,
-                        )
+                        fetchAndMergeAnimeDiscovery(catalogDiscoveryGeneration, catalog, allowRetry = true)
                     }
                     return@onSuccess
                 }
@@ -1813,7 +1808,7 @@ class MainActivity :
                 publishDiscovery(raw)
                 // Additive anime-native discovery catalog: merges This Season, real Genres,
                 // Studios, and Films when the Brain exposes `/api/v1/anime/discovery`.
-                fetchAndMergeAnimeDiscovery(gen, catalog, baseCategories, allowRetry = true)
+                fetchAndMergeAnimeDiscovery(gen, catalog, allowRetry = true)
             }.onFailure { Log.w(TAG, "Discovery unavailable: ${it.message}") }
         }
     }
@@ -1821,7 +1816,6 @@ class MainActivity :
     private fun fetchAndMergeAnimeDiscovery(
         gen: Int,
         catalog: JSONObject,
-        baseCategories: JSONArray,
         allowRetry: Boolean,
     ) {
         animeDiscoveryPending = true
@@ -1840,7 +1834,7 @@ class MainActivity :
                         main.postDelayed(
                             {
                                 if (!isDestroyed && gen == catalogDiscoveryGeneration) {
-                                    fetchAndMergeAnimeDiscovery(gen, catalog, baseCategories, allowRetry = false)
+                                    fetchAndMergeAnimeDiscovery(gen, catalog, allowRetry = false)
                                 }
                             },
                             4_000L,
@@ -1851,16 +1845,7 @@ class MainActivity :
                     return@onSuccess
                 }
                 animeDiscoveryPending = false
-                val merged = JSONArray()
-                for (i in 0 until baseCategories.length()) {
-                    val obj = baseCategories.optJSONObject(i) ?: continue
-                    if (obj.str("section") != "anime") merged.put(obj)
-                }
-                for (i in 0 until animeCats.length()) {
-                    animeCats.optJSONObject(i)?.let { merged.put(it) }
-                }
-                val combined = JSONObject(catalog.toString()).put("categories", merged)
-                publishDiscovery(combined.toString())
+                publishDiscovery(AnimeDiscovery.mergeDiscovery(catalog, animeCats).toString())
             }.onFailure {
                 animeDiscoveryPending = false
             }
