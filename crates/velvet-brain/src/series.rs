@@ -369,17 +369,23 @@ async fn resolve_kitsu_only_items(state: &BrainState, items: &mut Vec<MediaItem>
             resolved.push(item);
             continue;
         };
-        match state
+        let Ok(Some(work_id)) = state
             .db
             .resolve_work_id("kitsu", "anime", &kitsu, None)
             .await
-        {
-            Ok(Some(work_id)) if state.db.get_work(work_id).await.ok().flatten().is_some() => {
-                item.id = format!("work:{work_id}");
-                item.work_id = Some(work_id);
-                resolved.push(item);
-            }
-            _ => {}
+        else {
+            continue;
+        };
+        if let Ok(Some(work)) = state.db.get_work(work_id).await {
+            item.id = format!("work:{work_id}");
+            item.work_id = Some(work_id);
+            // Addons often list films as `anime`; a film must open and play as one.
+            item.kind = if work.entity_kind == velvet_proto::EntityKind::Movie {
+                MediaKind::Movie
+            } else {
+                MediaKind::Anime
+            };
+            resolved.push(item);
         }
     }
     *items = resolved;

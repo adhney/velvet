@@ -1859,7 +1859,13 @@ mod tests {
                     "poster": "https://art.example.com/ADDONKEY/known.jpg",
                     "logo": "https://art.example.com/ADDONKEY/logo.png"
                 },
-                {"id": "kitsu:2", "type": "anime", "name": "Unknown"}
+                {"id": "kitsu:2", "type": "anime", "name": "Unknown"},
+                {
+                    "id": "kitsu:3",
+                    "type": "anime",
+                    "name": "Film",
+                    "poster": "https://art.example.com/ADDONKEY/film.jpg"
+                }
             ]}))
         };
         let counted = hits.clone();
@@ -2075,21 +2081,7 @@ mod tests {
         let secrets = catalog_addon_secrets(format!("{addon}/title/manifest.json"));
         let (base, state, dir) = test_server(vec![], secrets).await;
         wait_for_addon_shelves(&state).await;
-        let work = velvet_proto::WorkRecord::new(
-            velvet_proto::EntityKind::Series,
-            velvet_proto::WorkDomain::Anime,
-            "Known",
-        );
-        let work_id = state.db.create_work(&work).await.unwrap();
-        state
-            .db
-            .upsert_alias(&velvet_proto::EntityAlias::new(
-                "kitsu", "anime", "1", work_id,
-            ))
-            .await
-            .unwrap();
-
-        // Velvet already has a poster for the anime, but no logo.
+        // Velvet already has a poster for both anime, but no logo.
         let (own_poster, source) = state
             .deferred_artwork_record(
                 velvet_artwork::ArtworkVariant::Poster,
@@ -2097,10 +2089,37 @@ mod tests {
             )
             .unwrap();
         state.persist_artwork_sources(&[source]).await;
-        let id = format!("work:{work_id}");
-        let mut own = crate::connections::bare_item(id, MediaKind::Anime, "Known".into());
-        own.poster_path = Some(own_poster.clone());
-        state.db.upsert_catalog_items(&[own]).await.unwrap();
+        let mut works = Vec::new();
+        for (kitsu, entity, kind, title) in [
+            (
+                "1",
+                velvet_proto::EntityKind::Series,
+                MediaKind::Anime,
+                "Known",
+            ),
+            (
+                "3",
+                velvet_proto::EntityKind::Movie,
+                MediaKind::Movie,
+                "Film",
+            ),
+        ] {
+            let work =
+                velvet_proto::WorkRecord::new(entity, velvet_proto::WorkDomain::Anime, title);
+            let work_id = state.db.create_work(&work).await.unwrap();
+            state
+                .db
+                .upsert_alias(&velvet_proto::EntityAlias::new(
+                    "kitsu", "anime", kitsu, work_id,
+                ))
+                .await
+                .unwrap();
+            let id = format!("work:{work_id}");
+            let mut own = crate::connections::bare_item(id.clone(), kind, title.into());
+            own.poster_path = Some(own_poster.clone());
+            state.db.upsert_catalog_items(&[own]).await.unwrap();
+            works.push((id, kind));
+        }
 
         let feed = format!("{base}/api/v1/feed/addoncat:shelves:movie:movies");
         for read in ["fresh", "cached"] {
@@ -2108,17 +2127,15 @@ mod tests {
             assert!(!body.contains("ADDONKEY"), "{read}: {body}");
             let page: FeedPageResponse = serde_json::from_str(&body).unwrap();
             let ids: Vec<_> = page.items.iter().map(|item| item.id.as_str()).collect();
-            assert_eq!(
-                ids,
-                ["movie:tt0000001", &format!("work:{work_id}")],
-                "{read}"
-            );
+            assert_eq!(ids, ["movie:tt0000001", &works[0].0, &works[1].0], "{read}");
             let poster = page.items[0].poster_path.as_deref().unwrap();
             assert!(poster.starts_with("/api/v1/artwork/"), "{read}: {poster}");
             assert_eq!(page.items[0].backdrop_path, None, "{read}");
-            let known = &page.items[1];
-            assert_eq!(known.poster_path.as_ref(), Some(&own_poster), "{read}");
-            let logo = known.clearlogo_path.as_deref().unwrap();
+            for (item, (_, kind)) in page.items[1..].iter().zip(&works) {
+                assert_eq!(item.kind, *kind, "{read}: a film stays a film");
+                assert_eq!(item.poster_path.as_ref(), Some(&own_poster), "{read}");
+            }
+            let logo = page.items[1].clearlogo_path.as_deref().unwrap();
             assert!(logo.starts_with("/api/v1/artwork/"), "{read}: {logo}");
         }
 
