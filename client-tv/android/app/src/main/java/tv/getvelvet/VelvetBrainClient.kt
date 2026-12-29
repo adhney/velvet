@@ -181,6 +181,9 @@ class VelvetBrainClient(
 
         fun onRadar(json: String) {}
 
+        /** The Brain's Dolby Vision policy for this TV. `Override(null)` follows the hardware. */
+        fun onDolbyVisionPolicy(policy: DolbyVisionPolicy) {}
+
         fun onRemoteCommand(command: RemoteCommand)
 
         /** The socket just (re)connected, so the brain needs this TV's current state. */
@@ -286,6 +289,7 @@ class VelvetBrainClient(
     private var selectingProfile = false
     private var refreshAfterSelect = false
     private var audience: RemoteCommand.DeviceAudience? = null
+    private var lastDolbyVision: DolbyVisionPolicy? = null
     private var policy: ViewerPolicy? = null
     internal val pendingRoomPlay = PendingRoomPlay()
     private var radarRequest = 0L
@@ -387,6 +391,8 @@ class VelvetBrainClient(
         if (baseUrl.isNotEmpty() && baseUrl != brainUrl) {
             viewer = null
             resetProfiles = true
+            lastDolbyVision = null
+            listener.onDolbyVisionPolicy(DolbyVisionPolicy.Override(null))
         }
         baseUrl = brainUrl
         synchronized(trustLock) {
@@ -524,7 +530,13 @@ class VelvetBrainClient(
             return
         }
         controlPost("/api/v1/devices/register", profile.toJson(), token, publish = false) { result ->
-            result.onSuccess {
+            result.onSuccess { body ->
+                // HTTP /register may return a stale online base while a previous socket lingers on
+                // Brain (lib.rs short-circuit), so only turn Dolby Vision off here; device_list turns
+                // it on or clears an override once this TV's socket is registered (RegistrationWatch).
+                runCatching {
+                    JSONObject(body).let { DeviceProfiles.parseDolbyVisionPolicy(it, it, profile.deviceId) }
+                }.getOrNull()?.takeIf { it.turnsOff }?.let(::applyDolbyVision)
                 bearer = token
                 enrollment = null
                 revokeRepin()
@@ -1035,8 +1047,16 @@ class VelvetBrainClient(
         }
     }
 
-    /** Updates the active TV profile (e.g. Audio output change) and re-registers with Brain immediately. */
+    private fun applyDolbyVision(policy: DolbyVisionPolicy) {
+        if (lastDolbyVision == policy) return
+        lastDolbyVision = policy
+        listener.onDolbyVisionPolicy(policy)
+    }
+
+    /** Updates the active TV profile (audio route or display change) and re-registers with Brain immediately. */
     fun updateProfile(next: VelvetDeviceProfile) {
+        // The same effective policy means something else against a new base, so report it again.
+        if (next.supportsDolbyVision != profile.supportsDolbyVision) lastDolbyVision = null
         profile = next
         if (!running) return
         registerDevice()
@@ -2079,6 +2099,7 @@ class VelvetBrainClient(
                 // Reader-thread only. Adjacent device_list and Play frames can both arrive
                 // before the main thread has even started the authoritative roster read.
                 private var announced: RemoteCommand.DeviceAudience? = null
+                private val registration = RegistrationWatch()
 
                 private fun onMain(webSocket: WebSocket, block: () -> Unit) {
                     main.post { if (expected == epoch && socket === webSocket) block() }
@@ -2098,6 +2119,10 @@ class VelvetBrainClient(
 
                 // Parsed on OkHttp's reader thread; only the dispatch hops to main.
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    RemoteCommand.parseRegisteredRoomRev(text, profile.deviceId)?.let(registration::acknowledge)
+                    RemoteCommand.parseOwnDeviceRow(text, profile.deviceId)
+                        ?.let(registration::dolbyVisionFrom)
+                        ?.let { dolbyVision -> onMain(webSocket) { applyDolbyVision(dolbyVision) } }
                     val receivedFor = viewer
                     val command = RemoteCommand.parse(text, profile.deviceId) ?: return
                     if (command is RemoteCommand.DeviceAudience) announced = command

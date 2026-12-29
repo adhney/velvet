@@ -1946,11 +1946,18 @@ Register a TV's hardware and manage known TVs.
 ### `POST /api/v1/devices/register`
 
 **Register or refresh a TV's hardware profile.** Returns the effective profile, with any overrides applied.
+`dolby_vision_override` is the explicit `supports_dolby_vision` override, or `null` when there is none. The
+effective value alone can't show an override that matches what the TV sent. Older Brains omit the field.
 For a TV that is already online, only its own WebSocket can change the stored profile.
 
 - **Auth:** Household. Phone bearers are refused.
 - **Body:** [`DeviceProfile`](#shared-types).
-- **Returns:** `200` `DeviceProfile`.
+- **Returns:** `200` `EffectiveDeviceProfile`.
+
+  ```ts
+  DeviceProfile & { dolby_vision_override: boolean | null }
+  ```
+
 - **Errors:**
   - `400` `device_id`, `name` and `model` must be 1 to 128 bytes.
   - `403` The bearer belongs to another TV or to a phone, or this TV ID is enrolled.
@@ -3404,8 +3411,8 @@ connections are open.
 1. The Brain sends `device_list`.
 2. Phones and open-LAN sockets get `household_prefs`, and `wrestling_prefs` and `reception_prefs` once the
    household has ever set them.
-3. A TV sends `register_device`. It gets `household_prefs` and possibly `wrestling_prefs`, then everyone gets a
-   new `device_list`. If the internet is down, the TV also gets `brain_connectivity`.
+3. A TV sends `register_device`. It gets `household_prefs`, possibly `wrestling_prefs`, and `device_registered`,
+   then everyone gets a new `device_list`. If the internet is down, the TV also gets `brain_connectivity`.
 
 A TV must register before anything else it sends counts. One socket can register one device ID.
 
@@ -3476,6 +3483,7 @@ viewer's. Guest night sends none.
 
 ```ts
 { type: "device_list", devices: ConnectedDeviceSummary[] }
+{ type: "device_registered", device_id: string, room_rev: number }
 { type: "watch_progress", progress: WatchProgress, viewer_id?: string }
 {
   type: "watched_changed", media_id: string, kind: "movie" | "series" | "anime",
@@ -3502,6 +3510,7 @@ viewer's. Guest night sends none.
 | Frame | Sent to | What to do |
 | --- | --- | --- |
 | `device_list` | Everyone, on any change to a device | Replace your list. |
+| `device_registered` | Only the socket whose `register_device` succeeded | Trust your own `device_list` row from this `room_rev` on. A lower one predates your registration. |
 | `watch_progress` | TVs showing that viewer; phones too after a manual watched mark | Update progress in place. |
 | `watched_changed` | TVs showing that viewer, and phones | Refresh episode lists and Up Next. |
 | `history_removed` | TVs showing that viewer | Remove the title from Continue Watching. |
@@ -3550,8 +3559,8 @@ type CommitResponse = {
 }
 type ConnectedDeviceSummary = {
   device_id: string, name: string, model: string, online: boolean, now_playing?: NowPlayingState | null,
-  screen?: string, telemetry?: DeviceTelemetry, profile?: DeviceProfile, room_rev?: number,
-  audience?: Audience
+  screen?: string, telemetry?: DeviceTelemetry, profile?: DeviceProfile,
+  dolby_vision_override?: boolean | null, room_rev?: number, audience?: Audience
 }
 type DeviceProfile = {
   device_id: string, name: string, model: string, max_width: number, max_height: number,

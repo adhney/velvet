@@ -34,7 +34,16 @@ impl Picture {
         if let Some(profile) = t.dv_profile {
             // A missing enhancement layer is definitive. Its presence alone
             // cannot distinguish MEL from FEL, so preserve the named layer.
-            r.hdr = hdr;
+            r.hdr = if hdr != 0 {
+                hdr
+            } else if matches!((profile, t.dv_bl_compat), (8, Some(1)) | (7, Some(6))) {
+                // The record itself proves an HDR10 base layer.
+                DV_HDR10
+            } else if r.hdr & DV != 0 {
+                r.hdr
+            } else {
+                DV
+            };
             r.dv_profile = match profile {
                 5 | 8 => profile,
                 7 if !t.dv_has_el => MEL,
@@ -64,7 +73,7 @@ impl Picture {
 
     fn fit(&self, c: &DeviceCaps) -> u64 {
         let hdr = self.r.hdr;
-        let pq = hdr & (HDR10 | HDR10_PLUS) != 0;
+        let pq = hdr & (HDR10 | HDR10_PLUS) != 0 && self.r.dv_profile != PROFILE_5;
         if hdr & DV != 0 {
             if !c.supports_dolby_vision {
                 return if pq && c.supports_hdr10 { 5 } else { 0 };
