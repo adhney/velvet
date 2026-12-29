@@ -4313,6 +4313,26 @@ test("Release Radar keeps a Newly Ready full season on that season when Up Next 
   assert.equal(plays(remote)[0].episode, 1);
 });
 
+test("the track chips show the language only and read the full track aloud", async () => {
+  const { remote, connect, setRoom, node } = profileFixture();
+  const buttons = {};
+  for (const id of ["audio-track-value", "subtitle-track-value"]) {
+    const attrs = new Map();
+    buttons[id] = attrs;
+    node(id).closest = () => ({ getAttribute: (k) => attrs.get(k) ?? null, setAttribute: (k, v) => attrs.set(k, v), removeAttribute: (k) => attrs.delete(k) });
+  }
+  await connect(null, { ...PLAYING, audio_track: "Hindi · DD+ 5.1 Atmos", subtitle_track: "English · SDH" });
+  assert.equal(node("audio-track-value").textContent, "Hindi");
+  assert.equal(node("subtitle-track-value").textContent, "English");
+  assert.equal(buttons["audio-track-value"].get("aria-label"), "Next audio track. Now Hindi · DD+ 5.1 Atmos");
+  assert.equal(buttons["subtitle-track-value"].get("aria-label"), "Next subtitle track. Now English · SDH");
+  setRoom(null, { ...PLAYING, audio_track: "Japanese", subtitle_track: null });
+  assert.equal(node("audio-track-value").textContent, "Japanese");
+  assert.equal(node("subtitle-track-value").hidden, true);
+  assert.equal(buttons["subtitle-track-value"].get("aria-label"), "Next subtitle track");
+  assert.ok(remote);
+});
+
 test("Newly Ready starts the followed season on the same first unwatched episode as the TV", async () => {
   for (const [homeSeason, expected] of [[2, 2], [1, 1]]) {
     const card = { ...GOT, saved: true, up_next: { season: homeSeason, episode: 2 } };

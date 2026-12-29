@@ -2571,18 +2571,8 @@
     setText($("now-title"), playing.title || "Untitled");
     setText($("now-subtitle"), playing.subtitle || "");
     renderBadges(playing.stream_badge || "");
-    const audioValue = $("audio-track-value");
-    if (audioValue) {
-      const label = (playing.audio_track || "").trim();
-      setText(audioValue, label);
-      audioValue.hidden = !label;
-    }
-    const subValue = $("subtitle-track-value");
-    if (subValue) {
-      const label = (playing.subtitle_track || "").trim();
-      setText(subValue, label);
-      subValue.hidden = !label;
-    }
+    renderTrackChip($("audio-track-value"), playing.audio_track, "Next audio track");
+    renderTrackChip($("subtitle-track-value"), playing.subtitle_track, "Next subtitle track");
     showArtwork(playing.media_id || null);
     swapIcon(playPauseIcon, playing.paused ? "#i-play" : "#i-pause");
     setAttr(playPauseButton, "aria-label", playing.paused ? "Play" : "Pause");
@@ -2590,6 +2580,17 @@
     renderTimes();
     syncTimesTimer();
     syncModebar();
+  }
+
+  /** The chip has room for the language only ("Hindi"); screen readers get the full track name. */
+  function renderTrackChip(value, track, action) {
+    if (!value) return;
+    const full = (track || "").trim();
+    const short = full.split(" · ")[0].trim() || full;
+    setText(value, short);
+    value.hidden = !short;
+    const button = value.closest?.("button");
+    if (button) setAttr(button, "aria-label", full ? `${action}. Now ${full}` : action);
   }
 
   function renderWatchReady(device, playing) {

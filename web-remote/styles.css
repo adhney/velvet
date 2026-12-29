@@ -694,7 +694,7 @@ button {
   white-space: nowrap;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  line-height: 1.1;
+  line-height: 1.3;
   color: var(--text);
 }
 .chip-value[hidden] { display: none; }
@@ -4016,13 +4016,24 @@ button {
   transition: transform var(--press) var(--ease-out), background-color var(--press), color var(--press);
 }
 .room-bar[hidden] { display: none; }
-.room-bar-text { display: inline-flex; gap: 5px; min-width: 0; white-space: nowrap; }
+.room-bar-text { display: inline-flex; gap: 5px; min-width: 0; line-height: 1.3; white-space: nowrap; }
 .room-bar-room { overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 600; }
-.room-bar-audience { flex: 0 1 auto; max-width: 48%; overflow: hidden; text-overflow: ellipsis; }
+.room-bar-audience { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
 .room-bar[data-audience="guest"] .room-bar-audience,
 .room-bar[data-audience="viewer"] .room-bar-audience { color: var(--lamp); }
 .room-bar-chevron { width: 14px; height: 14px; flex: none; opacity: 0.7; }
 .room-bar:active { transform: scale(0.97); background: var(--surface); }
+/* Phones: the logo keeps its square, and the TV and viewer stack so neither name is cut. */
+@media (max-width: 599px), (orientation: landscape) and (max-height: 520px) {
+  .top .wordmark-button { position: relative; width: 26px; min-height: 44px; }
+  .top .wordmark-button::after { content: ""; position: absolute; inset: 0 -9px; }
+  .top .wordmark-svg { flex: none; clip-path: inset(0 72% 0 0); }
+  .room-row { flex: 1 1 auto; }
+  .room-bar-text { flex-direction: column; align-items: flex-start; gap: 1px; line-height: 1.25; }
+  .room-bar-text > * { max-width: 100%; }
+  .room-bar-dot { display: none; }
+  .room-bar-audience { font-size: 11.5px; }
+}
 
 /* Tonight's audience. */
 .audience-sheet { max-height: 88dvh; }
