@@ -688,6 +688,44 @@ async fn adding_the_same_addon_again_keeps_its_catalog_choices() {
     assert!(!other.contains("movie:popular"), "{other}");
 }
 
+#[tokio::test]
+async fn serve_reads_addon_manifests_before_anyone_asks_for_shelves() {
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let seen = asked.clone();
+    let manifest = move || {
+        seen.notify_one();
+        std::future::ready(Json(json!({
+            "id": "lists",
+            "resources": ["catalog"],
+            "catalogs": [{"type": "movie", "id": "popular"}]
+        })))
+    };
+    let addon = Mock::serve(Router::new().route("/manifest.json", get(manifest))).await;
+    let dir = Scratch::new();
+    fs::write(
+        dir.path("velvet.toml"),
+        "[brain]\nenable_mdns=false\n[catalog]\nwarm_interval_mins=0\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path("secrets.toml"),
+        format!(
+            "[addons.lists]\nurl = '{}/manifest.json'\nallow_private_network = true\n",
+            addon.url
+        ),
+    )
+    .unwrap();
+    let _brain = dir
+        .command(&["serve", "--config", "velvet.toml", "--bind", "127.0.0.1:0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), asked.notified())
+        .await
+        .expect("the manifest is read at start");
+}
+
 fn live_diagnostics() -> Value {
     json!({
         "version": "test", "brain_name": "Test brain", "uptime_secs": 42,

@@ -2891,7 +2891,7 @@ impl PluginHost {
             let cache = self.inner.caps.clone();
             let addon = addon.clone();
             tasks.push(async move {
-                addon_caps::caps_for(&cache, &addon, &transport, addon_caps::Cold::Refresh)
+                addon_caps::caps_for(&cache, &addon, &transport, addon_caps::Cold::Prewarm)
                     .await
                     .map(|caps| (addon, caps))
             });
@@ -2993,7 +2993,7 @@ impl PluginHost {
             let addon = addon.clone();
             tasks.push(async move {
                 let caps =
-                    addon_caps::caps_for(&cache, &addon, &transport, addon_caps::Cold::Refresh)
+                    addon_caps::caps_for(&cache, &addon, &transport, addon_caps::Cold::Prewarm)
                         .await?;
                 let choices = addon_catalogs::catalog_choices_for(&addon, &caps);
                 Some((addon.id.clone(), choices))
@@ -3104,7 +3104,7 @@ impl PluginHost {
         if let Some((addon, caps)) = addon.zip(probe.caps.clone()) {
             let key = addon_caps::CapsKey::of(addon);
             if let Some(epoch) = self.inner.caps.begin(&key) {
-                self.inner.caps.publish(&key, epoch, Ok(caps), false);
+                self.inner.caps.publish(&key, epoch, Ok(caps), None);
             }
         }
     }

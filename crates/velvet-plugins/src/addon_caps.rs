@@ -1001,6 +1001,9 @@ pub(crate) enum Cold {
     Fallback,
     /// Use the fallback now and fetch the manifest in the background.
     Refresh,
+    /// The same for shelf lists, which are read before anyone needs the addon:
+    /// a failure is not remembered, so the next search still asks the addon.
+    Prewarm,
     /// Fetch the manifest and wait up to this long for it.
     Wait(Duration),
 }
@@ -1084,7 +1087,8 @@ impl CapsCache {
     /// - stale positive caps are returned and refreshed in the background;
     /// - with no positive caps, `cold` decides between the fallback (`None`),
     ///   a background fetch, or a bounded wait for one;
-    /// - a failure within [`FAILURE_TTL`] is not retried.
+    /// - a failure within [`FAILURE_TTL`] is not retried, unless it was a
+    ///   [`Cold::Prewarm`] one.
     ///
     /// Fetches run on a detached task: dropping this future (a caller's
     /// timeout) never cancels a fetch other callers wait for.
@@ -1123,7 +1127,7 @@ impl CapsCache {
                     if let Err(err) = &result {
                         tracing::debug!(error = %err, "addon manifest refresh failed");
                     }
-                    cache.publish(&key, epoch, result, true);
+                    cache.publish(&key, epoch, result, Some(cold));
                     drop(done);
                 });
             }
@@ -1161,14 +1165,21 @@ impl CapsCache {
 
     /// Publish a fetch result into `key`'s slot if it is still the same
     /// generation: a success replaces the caps, a failure keeps the last
-    /// good caps and only records the time.
-    pub(crate) fn publish(&self, key: &CapsKey, epoch: u64, result: FetchResult, background: bool) {
+    /// good caps and only records the time. `background` is the policy of the
+    /// lookup that started a background fetch.
+    pub(crate) fn publish(
+        &self,
+        key: &CapsKey,
+        epoch: u64,
+        result: FetchResult,
+        background: Option<Cold>,
+    ) {
         let now = (self.clock)();
         let mut state = self.lock();
         let Some(slot) = state.slots.get_mut(key).filter(|slot| slot.epoch == epoch) else {
             return;
         };
-        if background {
+        if background.is_some() {
             slot.refreshing = None;
         }
         match result {
@@ -1176,6 +1187,7 @@ impl CapsCache {
                 slot.good = Some((Arc::new(caps), now));
                 slot.failed_at = None;
             }
+            Err(_) if background == Some(Cold::Prewarm) => {}
             Err(_) => slot.failed_at = Some(now),
         }
     }
@@ -1227,7 +1239,7 @@ pub(crate) async fn probe_configured(
             Ok(manifest) => manifest.caps.clone().ok_or(AddonError::NotStremioAddon),
             Err(err) => Err(*err),
         };
-        cache.publish(&key, epoch, caps, false);
+        cache.publish(&key, epoch, caps, None);
     }
     fetched?.usable()
 }
@@ -1848,6 +1860,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_prewarm_leaves_the_next_search_free_to_ask() {
+        let cache = Arc::new(CapsCache::new());
+        let k = key("aio");
+        cache.retain([k.clone()]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ask = async |cold, result| {
+            let caps = cache
+                .caps(&k, cold, fetcher(&calls, Duration::ZERO, result))
+                .await;
+            settle().await;
+            caps
+        };
+        let wait = Cold::Wait(Duration::from_secs(1));
+        assert!(ask(Cold::Prewarm, Err(AddonError::Network)).await.is_none());
+        assert!(ask(wait, Ok(kitsu_caps())).await.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn late_fetches_never_repopulate_removed_or_changed_addons() {
         let cache = Arc::new(CapsCache::new());
         let k = key("aio");
@@ -1874,12 +1905,12 @@ mod tests {
         // Probes publish into the current generation only.
         let epoch = cache.begin(&k).unwrap();
         cache.retain([]);
-        cache.publish(&k, epoch, Ok(kitsu_caps()), false);
+        cache.publish(&k, epoch, Ok(kitsu_caps()), None);
         assert!(cache.peek(&k).is_none());
         assert!(cache.begin(&k).is_none(), "unconfigured keys get no slot");
         cache.retain([k.clone()]);
         let epoch = cache.begin(&k).unwrap();
-        cache.publish(&k, epoch, Ok(kitsu_caps()), false);
+        cache.publish(&k, epoch, Ok(kitsu_caps()), None);
         assert!(cache.peek(&k).is_some());
         assert!(!format!("{k:?} {cache:?}").contains("SECRET"));
     }
