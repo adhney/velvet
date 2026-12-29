@@ -2,16 +2,16 @@ use super::*;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use velvet_plugins::{
     AddonError, AddonUrl, KNOWN_SLOTS, MAX_ADDON_TIMEOUT_MS, MAX_ADDONS, MIN_ADDON_TIMEOUT_MS,
-    NetworkScope, StreamSample, addon_id_from_name, addon_timeout, is_known_slot,
+    ManifestProbe, NetworkScope, StreamSample, addon_id_from_name, addon_timeout, is_known_slot,
     is_reserved_addon_id, normalize_addon_url, sanitize_label, secret_for_slot, valid_addon_id,
 };
 use velvet_proto::{
-    ConnectedDeviceSummary, DeviceAuthPollRequest, DeviceAuthPollResponse, DeviceAuthStartRequest,
-    DeviceAuthStartResponse, DeviceProfilePatchRequest, DiagnosticPlugin, DiagnosticsReport,
-    ProviderSlotStatus, ProviderStatus, SetupAddonUpdateRequest, SetupAddonUpdateResponse,
-    SetupAddonValidateRequest, SetupAddonValidateResponse, SetupAddonsResponse,
-    SetupSecretUpdateRequest, SetupSecretUpdateResponse, SetupStatusResponse, SetupTokenResponse,
-    SetupValidateRequest, SetupValidateResponse,
+    AddonInfo, ConnectedDeviceSummary, DeviceAuthPollRequest, DeviceAuthPollResponse,
+    DeviceAuthStartRequest, DeviceAuthStartResponse, DeviceProfilePatchRequest, DiagnosticPlugin,
+    DiagnosticsReport, ProviderSlotStatus, ProviderStatus, SetupAddonUpdateRequest,
+    SetupAddonUpdateResponse, SetupAddonValidateRequest, SetupAddonValidateResponse,
+    SetupAddonsResponse, SetupSecretUpdateRequest, SetupSecretUpdateResponse, SetupStatusResponse,
+    SetupTokenResponse, SetupValidateRequest, SetupValidateResponse,
 };
 
 use crate::{AddonChange, AddonChangeError, providers, setup::DeviceAuthError};
@@ -1278,6 +1278,15 @@ fn auth_error(err: DeviceAuthError) -> ApiError {
 }
 
 async fn list_addons(State(state): State<Arc<BrainState>>) -> Json<SetupAddonsResponse> {
+    Json(SetupAddonsResponse {
+        builtin_scrapers: state.plugins.builtin_scrapers_enabled(),
+        max_addons: MAX_ADDONS,
+        addons: addons_with_catalogs(&state).await,
+    })
+}
+
+/// The configured addons, each with the catalog choices its manifest offers.
+pub(super) async fn addons_with_catalogs(state: &BrainState) -> Vec<AddonInfo> {
     let mut addons = state.plugins.custom_addons();
     let mut choices = state.plugins.addon_catalog_choices().await;
     for addon in &mut addons {
@@ -1285,11 +1294,7 @@ async fn list_addons(State(state): State<Arc<BrainState>>) -> Json<SetupAddonsRe
             addon.catalogs = catalogs;
         }
     }
-    Json(SetupAddonsResponse {
-        builtin_scrapers: state.plugins.builtin_scrapers_enabled(),
-        max_addons: MAX_ADDONS,
-        addons,
-    })
+    addons
 }
 
 fn invalid_addon(message: impl std::fmt::Display) -> ApiError {
@@ -1394,7 +1399,7 @@ async fn update_addon(
             return Err(invalid_addon("send only the id with clear=true"));
         }
         let id = checked_addon_id(request.id.as_deref().unwrap_or_default())?;
-        return run_addon_change(state, id, AddonChange::Remove, persist, None, None).await;
+        return run_addon_change(state, id, AddonChange::Remove, persist, None, None, None).await;
     }
     let url = request.url.as_deref().map(public_addon_url).transpose()?;
     if let Some(ms) = request.timeout_ms
@@ -1436,6 +1441,7 @@ async fn update_addon(
         return Err(invalid_addon("send a name for this addon"));
     }
     let mut manifest_name = None;
+    let mut probed = None;
     let mut warning = None;
     let mut playback_links = false;
     let validated = if request.validate {
@@ -1454,7 +1460,7 @@ async fn update_addon(
                     .probe_addon_url(url, NetworkScope::Public)
                     .await
                     .map_err(|err| addon_validation_error(err.for_remote()))?;
-                manifest_name = probe.name;
+                manifest_name = probe.name.clone();
                 if probe.has_streams
                     && let Ok(sample) = state
                         .plugins
@@ -1464,6 +1470,7 @@ async fn update_addon(
                     playback_links = sample.links > 0;
                     warning = sample.unplayable_warning();
                 }
+                probed = Some((url.clone(), probe));
             }
             (None, Some(id)) => match state.plugins.probe_addon(id).await.map(|info| info.status) {
                 Some(ProviderStatus::Ok) => {}
@@ -1525,7 +1532,7 @@ async fn update_addon(
         create_only,
         catalogs,
     };
-    run_addon_change(state, id, change, persist, validated, warning).await
+    run_addon_change(state, id, change, persist, probed, validated, warning).await
 }
 
 fn reserved_or_plugin_id(state: &BrainState, id: &str) -> bool {
@@ -1545,6 +1552,7 @@ async fn run_addon_change(
     id: String,
     change: AddonChange,
     persist: bool,
+    probed: Option<(AddonUrl, ManifestProbe)>,
     validated: Option<bool>,
     warning: Option<String>,
 ) -> Result<Json<SetupAddonUpdateResponse>, ApiError> {
@@ -1559,15 +1567,17 @@ async fn run_addon_change(
         .await
         .map_err(|_| internal("could not update addons"))?
         .map_err(addon_change_error)?;
+        if let Some((url, probe)) = &probed {
+            state.plugins.remember_addon_manifest(&id, url, probe);
+        }
         if persist && !removed {
             state.persist_setup_completed_if_ready().await;
         }
         let addon = if removed {
             None
         } else {
-            state
-                .plugins
-                .custom_addons()
+            addons_with_catalogs(&state)
+                .await
                 .into_iter()
                 .find(|a| a.id == id)
         };
@@ -1733,6 +1743,13 @@ mod tests {
                 "/manifest.json" => serde_json::json!({"resources":["stream"]}),
                 "/texts/manifest.json" => serde_json::json!({"resources":["subtitles"]}),
                 "/links/manifest.json" => serde_json::json!({"resources":["stream"]}),
+                "/lists/manifest.json" => serde_json::json!({
+                    "resources":["catalog"],
+                    "catalogs":[
+                        {"type":"movie","id":"top","name":"Top Movies"},
+                        {"type":"series","id":"new","name":"New Series"}
+                    ]
+                }),
                 "/links/stream/movie/tt0111161.json" => serde_json::json!({"streams":[{
                     "url":"https://aio.example.com/playback/private",
                     "behaviorHints":{"videoSize":42_000_000}
@@ -1837,6 +1854,50 @@ mod tests {
         assert!(
             state.setup_ever_completed(),
             "removal cannot reopen first-run setup"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_addon_replies_with_its_catalog_choices() {
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::config::BrainConfig {
+            data_dir: root.path().join("data"),
+            plugins_dir: root.path().join("plugins"),
+            secrets_path: root.path().join("test.toml"),
+            ..Default::default()
+        };
+        std::fs::create_dir(&config.plugins_dir).unwrap();
+        let transport = Arc::new(SampleTransport::default());
+        let state = Arc::new(
+            BrainState::new_with_plugin_transport(config, Default::default(), transport.clone())
+                .await
+                .unwrap(),
+        );
+        let save = async |body| {
+            let request = serde_json::from_value(body).unwrap();
+            let Json(reply) = update_addon(State(state.clone()), Ok(Json(request)))
+                .await
+                .map_err(|error| error.status())
+                .unwrap();
+            let catalogs = reply.addon.unwrap().catalogs;
+            catalogs
+                .into_iter()
+                .map(|c| (c.key, c.enabled))
+                .collect::<Vec<_>>()
+        };
+        let choices = |top, new| vec![("movie:top".into(), top), ("series:new".into(), new)];
+
+        let added =
+            save(serde_json::json!({"id":"lists", "url":"https://lists.example.com/lists"})).await;
+        assert_eq!(added, choices(true, true));
+        let toggled =
+            save(serde_json::json!({"id":"lists", "catalogs":["series:new"], "validate":false}))
+                .await;
+        assert_eq!(toggled, choices(false, true));
+        assert_eq!(
+            transport.0.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the validation probe is the only manifest request"
         );
     }
 

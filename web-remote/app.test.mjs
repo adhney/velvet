@@ -11287,6 +11287,7 @@ test("AIOManager import previews, scrubs API key, warns on overlap, imports sele
     },
   }, { token: "a".repeat(64) });
 
+  api.setMode("browse");
   api.openSetupSheet("setup");
   await settle();
   const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
@@ -11319,6 +11320,7 @@ test("AIOManager import previews, scrubs API key, warns on overlap, imports sele
   assert.match(previewText, /AIOStreams/);
   assert.match(previewText, /Velvet’s scraper plugins are also enabled/);
   assert.match(previewText, /Skipped \(2\)/);
+  assert.match(previewText, /Metadata only \(Velvet uses stream, subtitle, and catalog addons\)/);
   assert.match(previewText, /--allow-private-network/);
 
   // 3. 410 expired preview returns to form without hiding Stream Sources.
@@ -11340,6 +11342,7 @@ test("AIOManager import previews, scrubs API key, warns on overlap, imports sele
   assert.deepEqual(importCall.body.keys, [1]);
   assert.match(collectText(section), /1 addon imported/);
   assert.equal(addons.length, 1);
+  assert.equal(calls.filter((c) => c.url === "/api/v1/discovery").length, 2, "an import reloads the shelves");
 });
 
 test("Library-only browse auto-lands on Library, preserves A-Z sort across tabs, and hides duplicate library chips in Lists", async () => {
@@ -12185,6 +12188,7 @@ test("Setup addon cards render server catalog choices and save toggles", async (
   api.openSetupSheet("setup");
   await settle();
   const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  section.isConnected = true;
   const groups = () => byClass(section, "addon-catalogs");
   const box = (key) => byAction(section, "catalog:" + key);
   const state = () => findAll(section, (n) => String(n.dataset?.action || "").startsWith("catalog:"))
@@ -12283,4 +12287,76 @@ test("Browse keeps addon anime shelves after the native ones and picks up shelve
   api.invalidateBrowseShelves();
   await settle(20);
   assert.deepEqual(animeShelves(), ["anime_legacy", "addoncat:lists:anime:top"]);
+});
+
+test("addon changes reload Browse, a check reveals catalogs, and a locked save opens the setup gate", async () => {
+  const catalogs = [{ key: "movie:popular", name: "Popular Movies", section: "movies", enabled: true }];
+  const lists = { id: "lists", name: "Lists", status: "unchecked" };
+  let addons = [lists, { id: "old", name: "Old", status: "ok" }];
+  let locked = false;
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, {
+      needs_setup: false, setup_token_required: locked, setup_unlocked: !locked,
+      playback_addon_configured: true, slots: [],
+    }),
+    "GET /api/v1/setup/addons": () => jsonReply(200, { builtin_scrapers: true, max_addons: 16, addons }),
+    "POST /api/v1/setup/addons": (body) => {
+      if (locked) return jsonReply(401, { code: "SETUP_TOKEN_REQUIRED", error: "locked" });
+      if (body.url) {
+        const added = { id: "new", name: "New", status: "ok" };
+        addons = [...addons, added];
+        return jsonReply(200, { id: added.id, addon: added, removed: false, persisted: true });
+      }
+      if (body.clear) {
+        addons = [lists];
+        return jsonReply(200, { id: body.id, addon: null, removed: true, persisted: true });
+      }
+      lists.catalogs = lists.catalogs.map((c) => ({ ...c, enabled: body.catalogs.includes(c.key) }));
+      return jsonReply(200, { addon: lists, persisted: true });
+    },
+    "POST /api/v1/setup/addons/validate": () => {
+      lists.catalogs = catalogs;
+      return jsonReply(200, { valid: true, status: "ok" });
+    },
+    "GET /api/v1/discovery": () => jsonReply(200, { categories: [{ id: "trending_movies", label: "Trending", group: "trending", section: "movies" }] }),
+    "GET /api/v1/anime/discovery": () => jsonReply(200, { categories: [] }),
+  }, { token: "a".repeat(64) });
+  const discoveries = () => calls.filter((c) => c.url === "/api/v1/discovery").length;
+
+  api.setMode("browse");
+  await settle(20);
+  assert.equal(discoveries(), 1);
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  section.isConnected = true;
+  const box = () => byAction(section, "catalog:movie:popular");
+  assert.ok(!box(), "an addon that was never read has no catalogs to offer yet");
+
+  byAction(section, "verify").dispatch("click");
+  await settle(20);
+  assert.equal(box()?.checked, true);
+
+  box().checked = false;
+  box().dispatch("change");
+  await settle(20);
+  assert.equal(discoveries(), 2, "a saved choice reloads the shelves");
+
+  byAction(byClass(section, "addon-card")[1], "remove").dispatch("click");
+  findAll(section, (node) => node.textContent === "Confirm remove")[0].dispatch("click");
+  await settle(20);
+  assert.equal(discoveries(), 3, "a removed addon reloads the shelves");
+
+  findAll(section, (node) => node.id === "addon-url")[0].value = "https://example.invalid/manifest.json";
+  byClass(section, "secret-form")[0].dispatch("submit", { preventDefault() {} });
+  await settle(20);
+  assert.equal(discoveries(), 4, "a new addon reloads the shelves");
+
+  locked = true;
+  box().checked = true;
+  box().dispatch("change");
+  await settle(20);
+  assert.equal(discoveries(), 4);
+  assert.equal(remote.elementById("setup-token-gate").hidden, false);
+  assert.doesNotMatch(domStrings(section), /save the catalog choices/);
 });

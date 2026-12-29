@@ -35,6 +35,7 @@ use crate::addon_import::{
     BatchAddonOutcome, BatchAddonSpec, LeasedCandidate, PreviewInsertError, PreviewLookupError,
     plan_aiomanager_preview,
 };
+use crate::http::admin::addons_with_catalogs;
 use crate::http::{ApiError, api_error, coded_error, no_store_async};
 
 const MAX_IMPORT_BODY: usize = 16 * 1024;
@@ -238,9 +239,8 @@ async fn import_aiomanager(
     let mut to_process: Vec<LeasedCandidate> = Vec::new();
     for cand in leased {
         if let Some(existing_id) = cand.imported_addon_id {
-            let addon = state
-                .plugins
-                .custom_addons()
+            let addon = addons_with_catalogs(&state)
+                .await
                 .into_iter()
                 .find(|a| a.id == existing_id);
             pre_results.push(AioManagerImportItemResult {
@@ -306,6 +306,7 @@ async fn import_aiomanager(
         let _lease = lease_guard;
         let mut results = pre_results;
         let mut ready_specs: Vec<(BatchAddonSpec, bool)> = Vec::new();
+        let mut probed_by_key = std::collections::HashMap::new();
 
         if validate && !to_process.is_empty() {
             let probed = stream::iter(to_process.into_iter().map(|cand| {
@@ -330,6 +331,8 @@ async fn import_aiomanager(
                         // untrusted manifest restore a reflected API key or
                         // rename what the user approved), and trust only the
                         // verified manifest's stream capability.
+                        let has_streams = probe.has_streams;
+                        probed_by_key.insert(key, (url.clone(), probe));
                         ready_specs.push((
                             BatchAddonSpec {
                                 key,
@@ -339,7 +342,7 @@ async fn import_aiomanager(
                                 playback_links: false,
                                 timeout_ms: None,
                             },
-                            probe.has_streams,
+                            has_streams,
                         ));
                     }
                     Err(err) => {
@@ -432,7 +435,14 @@ async fn import_aiomanager(
             .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "could not save addons"))?
             .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "could not save addons"))?;
 
-            let current_addons = state_for_op.plugins.custom_addons();
+            for outcome in &batch_outcomes {
+                if let BatchAddonOutcome::Imported { key, id } = outcome
+                    && let Some((url, probe)) = probed_by_key.get(key)
+                {
+                    state_for_op.plugins.remember_addon_manifest(id, url, probe);
+                }
+            }
+            let current_addons = addons_with_catalogs(&state_for_op).await;
             for outcome in batch_outcomes {
                 match outcome {
                     BatchAddonOutcome::Imported { key, id } => {
@@ -524,7 +534,7 @@ async fn import_aiomanager(
             failed_count,
             persisted: persist,
             results,
-            addons: state_for_op.plugins.custom_addons(),
+            addons: addons_with_catalogs(&state_for_op).await,
         }))
     })
     .await
@@ -566,6 +576,18 @@ mod tests {
             let host = req.url.host_str().unwrap_or_default().to_owned();
             Box::pin(async move {
                 match (host.as_str(), path.as_str()) {
+                    ("v3-cinemeta.strem.io", "/manifest.json") => Ok(OutboundResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: serde_json::json!({
+                            "id": "com.linvo.cinemeta",
+                            "name": "Cinemeta",
+                            "resources": ["catalog", "meta"],
+                            "catalogs": [{"type": "movie", "id": "top", "name": "Popular"}]
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    }),
                     ("aio.example.com", p) if p.ends_with("/manifest.json") => {
                         Ok(OutboundResponse {
                             status: 200,
@@ -713,6 +735,45 @@ mod tests {
                 .unwrap(),
         );
         (root, state)
+    }
+
+    #[tokio::test]
+    async fn imported_addons_carry_their_catalog_choices() {
+        let (_root, state) = test_state(Arc::new(MockImportTransport::new(false))).await;
+        let Json(preview) = preview_aiomanager(
+            State(state.clone()),
+            Ok(Json(SetupAioManagerPreviewRequest {
+                url: "https://manager.example.com".into(),
+                api_key: CANARY_KEY.into(),
+            })),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        // The second round answers `AlreadyAdded` from the session.
+        for outcome in [
+            AioManagerImportOutcome::Imported,
+            AioManagerImportOutcome::AlreadyAdded,
+        ] {
+            let Json(reply) = import_aiomanager(
+                State(state.clone()),
+                Ok(Json(SetupAioManagerImportRequest {
+                    import_id: preview.import_id.clone(),
+                    keys: vec![0],
+                    validate: true,
+                    persist: true,
+                })),
+            )
+            .await
+            .map_err(|e| e.status())
+            .unwrap();
+            assert_eq!(reply.results[0].outcome, outcome);
+            for addon in [reply.results[0].addon.as_ref().unwrap(), &reply.addons[0]] {
+                assert_eq!(addon.catalogs.len(), 1);
+                assert_eq!(addon.catalogs[0].key, "movie:top");
+                assert!(addon.catalogs[0].enabled);
+            }
+        }
     }
 
     #[tokio::test]

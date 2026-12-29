@@ -3099,6 +3099,19 @@ impl PluginHost {
         addons::probe_manifest(transport.as_ref(), url, scope).await
     }
 
+    /// Keep the manifest that `probe` read from `url` as the caps of the addon
+    /// now saved as `id`, so its catalogs are known without another fetch.
+    pub fn remember_addon_manifest(&self, id: &str, url: &AddonUrl, probe: &ManifestProbe) {
+        let routes = self.inner.routes();
+        let addon = routes.addons.iter().find(|a| a.id == id && a.url == *url);
+        if let Some((addon, caps)) = addon.zip(probe.caps.clone()) {
+            let key = addon_caps::CapsKey::of(addon);
+            if let Some(epoch) = self.inner.caps.begin(&key) {
+                self.inner.caps.publish(&key, epoch, Ok(caps), false);
+            }
+        }
+    }
+
     /// Sample a configured addon (see [`PluginHost::sample_addon_url`]);
     /// `None` when no active addon has this id.
     pub async fn sample_addon(&self, id: &str) -> Option<Result<StreamSample, AddonError>> {

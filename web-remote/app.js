@@ -11182,6 +11182,8 @@
       const valid = res?.valid === true;
       const status = (cleanText(res?.status) || (valid ? "ok" : "invalid")).toLowerCase();
       const problem = cleanText(res?.problem);
+      // The check read the manifest, so the Brain can list this addon's catalogs now.
+      if (valid) await loadAddons();
       updateAddonLocally(addon.id, { status, problem: valid ? null : problem });
       const warning = cleanText(res?.warning);
       const sample = addonSampleLine(res);
@@ -11235,6 +11237,7 @@
       });
       loadSetupStatus({ silent: true });
       if (addonsData) addonsData.addons = addonsData.addons.filter((a) => a.id !== addon.id);
+      invalidateBrowseShelves();
       addonUiState.delete(addon.id);
       haptic(10);
       toast(res?.persisted === false ? `${addon.name} removed until the brain restarts` : `${addon.name} removed`);
@@ -11347,6 +11350,7 @@
       // The brain has the link now; scrub it from the page right away.
       clearAddonFormInputs();
       loadSetupStatus({ silent: true, afterAddonSave: true });
+      invalidateBrowseShelves();
       if (gen !== addonForm.gen) return;
       const info = toAddonInfo(res?.addon);
       const id = info?.id || cleanText(res?.id);
@@ -11544,7 +11548,7 @@
       element(
         "p",
         "slot-desc",
-        "Fetches your stream and subtitle addons once so you can pick what to import. Your API key is never stored on your Brain.",
+        "Fetches your stream, subtitle, and catalog addons once so you can pick what to import. Your API key is never stored on your Brain.",
       ),
       buildHostCommandLine(
         "For a self-hosted LAN AIOManager, run ",
@@ -11746,7 +11750,7 @@
   function aioSkipReasonText(item) {
     switch (item.skip_reason) {
       case "unsupported_resources":
-        return "Catalog or metadata only (Velvet uses stream and subtitle addons)";
+        return "Metadata only (Velvet uses stream, subtitle, and catalog addons)";
       case "already_configured":
         return item.existing_addon_id
           ? `Already in Velvet as “${item.existing_addon_id}”`
@@ -11885,6 +11889,7 @@
       aioImport.busy = null;
       if (aioImport.results.imported_count > 0) {
         loadSetupStatus({ silent: true, afterAddonSave: true });
+        invalidateBrowseShelves();
         haptic(14);
         toast(
           aioImport.results.failed_count > 0
@@ -11959,7 +11964,7 @@
         dom.list.replaceChildren();
         if (!importable.length) {
           dom.list.append(
-            element("li", "slot-desc", "No new stream or subtitle addons found to import from this AIOManager account."),
+            element("li", "slot-desc", "No new stream, subtitle, or catalog addons found to import from this AIOManager account."),
           );
         } else {
           for (const item of importable) {
@@ -12375,9 +12380,10 @@
         body: { id: addon.id, catalogs: keys, validate: false },
         timeoutMs: 15000,
       });
+      invalidateBrowseShelves();
       await loadAddons();
     } catch (err) {
-      ui.feedback = { state: "error", message: err?.message || "Could not save catalog choices." };
+      if (!requestSetupUnlock(err)) ui.feedback = addonErrorFeedback(err, "Couldn’t save the catalog choices.");
     } finally {
       ui.busy = null;
       rerenderAddonCard(addon.id);

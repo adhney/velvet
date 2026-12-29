@@ -1328,7 +1328,7 @@ pub(crate) async fn sample_streams(
     Ok(sample)
 }
 
-/// Outcome of a manifest probe.
+/// A fetched manifest: what probes report and what scrapes route by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestProbe {
     /// Sanitized manifest name, when present.
@@ -1337,28 +1337,19 @@ pub struct ManifestProbe {
     pub has_streams: bool,
     /// Catalog-only manifests are valid and appear in discovery.
     pub has_catalogs: bool,
-}
-
-/// A fetched manifest: what probes report and what scrapes route by.
-#[derive(Debug)]
-pub(crate) struct FetchedManifest {
-    pub(crate) probe: ManifestProbe,
     /// `None` when the manifest has no usable `resources` / `catalogs`.
     pub(crate) caps: Option<crate::addon_caps::ManifestCaps>,
 }
 
-impl FetchedManifest {
+impl ManifestProbe {
     /// A usable addon offers `stream`, `subtitles`, and/or `catalog`
     /// (catalog-only and subtitle-only addons are valid).
-    pub(crate) fn usable(&self) -> Result<ManifestProbe, AddonError> {
+    pub(crate) fn usable(self) -> Result<Self, AddonError> {
         match &self.caps {
             Some(caps)
-                if caps.stream.is_some()
-                    || caps.subtitles.is_some()
-                    || caps.offers_catalog
-                    || !caps.catalogs.is_empty() =>
+                if caps.stream.is_some() || caps.subtitles.is_some() || caps.offers_catalog =>
             {
-                Ok(self.probe.clone())
+                Ok(self)
             }
             _ => Err(AddonError::NotStremioAddon),
         }
@@ -1371,7 +1362,7 @@ pub(crate) async fn fetch_manifest(
     transport: &dyn HttpTransport,
     url: &AddonUrl,
     scope: NetworkScope,
-) -> Result<FetchedManifest, AddonError> {
+) -> Result<ManifestProbe, AddonError> {
     let body = get_body(
         transport,
         url.manifest_url(),
@@ -1387,14 +1378,10 @@ pub(crate) async fn fetch_manifest(
         return Err(AddonError::NotStremioAddon);
     }
     let caps = manifest.caps();
-    Ok(FetchedManifest {
-        probe: ManifestProbe {
-            name: manifest.name.as_deref().and_then(sanitize_label),
-            has_streams: caps.as_ref().is_some_and(|caps| caps.stream.is_some()),
-            has_catalogs: caps
-                .as_ref()
-                .is_some_and(|caps| caps.offers_catalog || !caps.catalogs.is_empty()),
-        },
+    Ok(ManifestProbe {
+        name: manifest.name.as_deref().and_then(sanitize_label),
+        has_streams: caps.as_ref().is_some_and(|caps| caps.stream.is_some()),
+        has_catalogs: caps.as_ref().is_some_and(|caps| caps.offers_catalog),
         caps,
     })
 }
@@ -1763,8 +1750,6 @@ pub(crate) struct WireManifest {
     offers_streams: bool,
     /// Any `resources` entry is the subtitles resource.
     offers_subtitles: bool,
-    /// Any `resources` entry is the catalog resource, or `catalogs` is set.
-    offers_catalogs: bool,
     types: Option<Vec<String>>,
     id_prefixes: Option<crate::addon_caps::Prefixes>,
     resources: Option<crate::addon_caps::WireResources>,
@@ -1839,8 +1824,6 @@ impl<'de> Deserialize<'de> for WireManifest {
                     .resources
                     .as_ref()
                     .is_some_and(|r| r.subtitles.is_some());
-                out.offers_catalogs = out.resources.as_ref().is_some_and(|r| r.catalog.is_some())
-                    || !out.catalogs.is_empty();
                 Ok(out)
             }
         }
@@ -4453,12 +4436,10 @@ mod tests {
             "colon ids are kept, path separators are not"
         );
         assert!(
-            FetchedManifest {
-                probe: ManifestProbe {
-                    name: Some("Cinemeta".into()),
-                    has_streams: false,
-                    has_catalogs: true,
-                },
+            ManifestProbe {
+                name: Some("Cinemeta".into()),
+                has_streams: false,
+                has_catalogs: true,
                 caps: Some(caps),
             }
             .usable()
