@@ -649,6 +649,45 @@ async fn addon_add_explains_unusable_streams_without_requesting_playback() {
     );
 }
 
+#[tokio::test]
+async fn adding_the_same_addon_again_keeps_its_catalog_choices() {
+    let dir = Scratch::new();
+    let saved = "[addons.lists]\nurl = 'https://lists.example.com/one/manifest.json'\ncatalogs = ['movie:popular']\n";
+    fs::write(dir.path("secrets.toml"), saved).unwrap();
+    fs::write(dir.path("velvet.toml"), "").unwrap();
+    let add = async |url: &str| {
+        let mut child = dir
+            .command(&[
+                "addon",
+                "add",
+                "lists",
+                "--no-validate",
+                "--config",
+                "velvet.toml",
+                "--json",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{url}\n").as_bytes())
+            .await
+            .unwrap();
+        parsed(&child.wait_with_output().await.unwrap(), 0);
+        fs::read_to_string(dir.path("secrets.toml")).unwrap()
+    };
+    let same = add("https://lists.example.com/one/manifest.json").await;
+    assert!(same.contains("movie:popular"), "{same}");
+    let other = add("https://lists.example.com/two/manifest.json").await;
+    assert!(other.contains("lists.example.com/two"), "{other}");
+    assert!(!other.contains("movie:popular"), "{other}");
+}
+
 fn live_diagnostics() -> Value {
     json!({
         "version": "test", "brain_name": "Test brain", "uptime_secs": 42,

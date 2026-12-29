@@ -1899,6 +1899,19 @@ mod tests {
             1,
             "the validation probe is the only manifest request"
         );
+
+        // The same addon, written by hand with its manifest path, keeps its choices.
+        let secrets = root.path().join("test.toml");
+        let saved = std::fs::read_to_string(&secrets).unwrap();
+        let by_hand = saved.replace(".com/lists", ".com/lists/manifest.json");
+        assert_ne!(by_hand, saved);
+        std::fs::write(&secrets, by_hand).unwrap();
+        let url = "https://lists.example.com/lists";
+        let again = save(serde_json::json!({"id":"lists", "url":url})).await;
+        assert_eq!(again, choices(false, true));
+        let url = "https://other.example.com/lists";
+        let other = save(serde_json::json!({"id":"lists", "url":url})).await;
+        assert_eq!(other, choices(true, true));
     }
 
     #[tokio::test]

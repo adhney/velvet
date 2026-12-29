@@ -195,6 +195,13 @@ impl AddonSecret {
         }
     }
 
+    /// True when `url`, a normalized addon URL, is the one already saved here.
+    pub fn has_url(&self, url: &str) -> bool {
+        self.url == url
+            || normalize_addon_url(&self.url, self.scope())
+                .is_ok_and(|saved| saved.expose_secret() == url)
+    }
+
     /// Only the brain host may change env-sourced, private-network,
     /// torrent-engine, or malformed (hand-edited) addons: a setting given
     /// on the host for one addon must not pass to whatever URL the setup

@@ -216,7 +216,7 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
             warnings.extend(sample.unplayable_warning());
         }
     }
-    let addon = AddonSecret {
+    let mut addon = AddonSecret {
         url: url.expose_secret().to_owned(),
         name: options
             .name
@@ -232,6 +232,12 @@ pub(super) async fn add(cli: &CliOptions, options: AddOptions) -> Result<Output>
     {
         let _lock = config::lock_for_update(&config.secrets_path)?;
         let mut secrets = config::read_secrets_file(&config.secrets_path)?;
+        // The same addon keeps the catalog shelves picked for it.
+        addon.catalogs = secrets
+            .addons
+            .get(&options.id)
+            .filter(|saved| saved.has_url(&addon.url))
+            .and_then(|saved| saved.catalogs.clone());
         config::set_addon(&mut secrets, &options.id, addon.clone());
         config::write_secrets_atomic(&config.secrets_path, &secrets)?;
     }

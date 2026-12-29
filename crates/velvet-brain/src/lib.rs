@@ -5828,7 +5828,7 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
             match url {
                 Some(url) => {
                     // A different addon URL advertises different shelves.
-                    if addon.url != *url {
+                    if !addon.has_url(url) {
                         addon.catalogs = None;
                     }
                     addon.url = url.clone();

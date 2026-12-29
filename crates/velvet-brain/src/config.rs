@@ -1223,7 +1223,7 @@ fn parse_addon_entry(value: toml::Value) -> AddonSecret {
         Ok(addon) => addon,
         Err(_) => preserve(
             &value,
-            "expected url and name as strings, allow_private_network, allow_p2p_engine and playback_links as true/false, timeout_ms as an integer"
+            "expected url and name as strings, allow_private_network, allow_p2p_engine and playback_links as true/false, timeout_ms as an integer, catalogs as a list of strings"
                 .into(),
         ),
     }
@@ -1917,7 +1917,8 @@ url = "https://n.example.com/x"
         let wrong: toml::Value =
             toml::from_str("url = 'https://catalog.example.com'\ncatalogs = 'anime:trending'\n")
                 .unwrap();
-        assert!(parse_addon_entry(wrong).problem.is_some());
+        let problem = parse_addon_entry(wrong).problem.unwrap();
+        assert!(problem.contains("catalogs"), "{problem}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
