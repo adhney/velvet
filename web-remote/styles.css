@@ -4751,18 +4751,17 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   margin: 0 -16px;
 }
 .seek-ruler-filament .scrub::-webkit-slider-runnable-track {
-  height: 2px;
-  border-radius: 0;
+  background: linear-gradient(to right, var(--lamp) var(--fill), rgb(233 218 187 / 0.24) var(--fill));
 }
 .seek-ruler-filament .scrub::-webkit-slider-thumb {
-  width: 10px;
-  height: 10px;
-  margin-top: -4px;
   box-shadow: 0 0 8px rgb(233 218 187 / 0.55);
 }
-.seek-ruler-filament .scrub::-moz-range-track,
-.seek-ruler-filament .scrub::-moz-range-progress { height: 2px; border-radius: 0; }
-.seek-ruler-filament .scrub::-moz-range-thumb { width: 10px; height: 10px; }
+.seek-ruler-filament .scrub::-moz-range-track { background: rgb(233 218 187 / 0.24); }
+.seek-ruler-filament .scrub::-moz-range-progress { background: var(--lamp); }
+/* No length from the TV yet: a plain bar with no dot, so nothing claims a position. */
+.seek-ruler[data-length="unknown"] .scrub { opacity: 1; }
+.seek-ruler[data-length="unknown"] .scrub::-webkit-slider-thumb { opacity: 0; }
+.seek-ruler[data-length="unknown"] .scrub::-moz-range-thumb { opacity: 0; }
 .seek-ruler-filament .seek-ruler-origin {
   position: absolute;
   top: 50%;

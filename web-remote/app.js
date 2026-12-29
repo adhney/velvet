@@ -2192,13 +2192,19 @@
     if (timeDom.disabled !== disabled) {
       scrub.disabled = disabled;
       timeDom.disabled = disabled;
+      const ruler = $("scrub-ruler");
+      if (ruler?.dataset) {
+        if (disabled) ruler.dataset.length = "unknown";
+        else delete ruler.dataset.length;
+      }
     }
     const max = String(Math.max(1, durationSecond));
     if (timeDom.max !== max) {
       scrub.max = max;
       timeDom.max = max;
     }
-    const value = String(second);
+    // Without a length the range is 0 to 1, so the elapsed second would pin the dot to the far end.
+    const value = disabled ? "0" : String(second);
     if (!scrubbing && timeDom.value !== value) {
       scrub.value = value;
     }
@@ -2209,7 +2215,7 @@
       $("scrub-ruler")?.style?.setProperty?.("--fill", fill);
       timeDom.fill = fill;
     }
-    const aria = `${clock(second)} of ${clock(duration)}`;
+    const aria = disabled ? clock(second) : `${clock(second)} of ${clock(duration)}`;
     if (timeDom.aria !== aria) {
       scrub.setAttribute("aria-valuetext", aria);
       timeDom.aria = aria;

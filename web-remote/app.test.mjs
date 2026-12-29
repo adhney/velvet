@@ -4333,6 +4333,22 @@ test("the track chips show the language only and read the full track aloud", asy
   assert.ok(remote);
 });
 
+test("without a length from the TV the progress bar claims no position, and recovers when the length arrives", async () => {
+  const { connect, setRoom, node } = profileFixture();
+  const playing = { ...PLAYING, position_secs: 612, paused: true };
+  await connect(null, { ...playing, duration_secs: 0 });
+  assert.equal(node("scrub").value, "0", "the dot is not pinned to the far end");
+  assert.equal(node("scrub").disabled, true);
+  assert.equal(node("scrub-ruler").dataset.length, "unknown");
+  assert.equal(node("time-position").textContent, "10:12", "elapsed time still shows");
+  assert.equal(node("scrub").getAttribute("aria-valuetext"), "10:12");
+  setRoom(null, { ...playing, duration_secs: 1470 });
+  assert.equal(node("scrub").value, "612");
+  assert.equal(node("scrub").disabled, false);
+  assert.equal(node("scrub-ruler").dataset.length, undefined);
+  assert.equal(node("scrub").getAttribute("aria-valuetext"), "10:12 of 24:30");
+});
+
 test("Newly Ready starts the followed season on the same first unwatched episode as the TV", async () => {
   for (const [homeSeason, expected] of [[2, 2], [1, 1]]) {
     const card = { ...GOT, saved: true, up_next: { season: homeSeason, episode: 2 } };
