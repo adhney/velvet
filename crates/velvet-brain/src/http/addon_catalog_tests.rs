@@ -746,6 +746,18 @@ async fn raw_artwork_stored_earlier_never_reaches_a_client() {
     let (code, _, page) = feed(&state, MOVIES).await;
     assert_eq!(code, StatusCode::OK);
     assert!(!page.to_string().contains("ADDONKEY"), "{page}");
+    // Nothing has rewritten the rows, and every screen reads them.
+    for card in &cards {
+        let (code, details) = media(&state, &card.id).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(details["title"], "Old");
+        assert!(!details.to_string().contains("ADDONKEY"), "{details}");
+        let saved = state.db.set_saved(&card.id, card.kind, "Old", None, true);
+        saved.await.unwrap();
+    }
+    let (_, _, saved) = feed(&state, "saved_all").await;
+    assert_eq!(saved["items"].as_array().unwrap().len(), 2, "{saved}");
+    assert!(!saved.to_string().contains("ADDONKEY"), "{saved}");
 
     poison_all().await;
     lists.catalog(200, metas);
@@ -766,6 +778,37 @@ async fn raw_artwork_stored_earlier_never_reaches_a_client() {
     }
     let row = state.db.kv_get(&key).await.unwrap().unwrap();
     assert!(!row.contains("ADDONKEY"), "{row}");
+}
+
+/// Without prewarmed artwork the built-in catalogs' own URLs are what a card
+/// shows, on native pages and in details. Only addon URLs next to them go.
+#[tokio::test]
+async fn native_artwork_survives_next_to_raw_addon_artwork() {
+    let (_root, state, _lists) = brain(None).await;
+    const TMDB: &str = "https://image.tmdb.org/t/p/w500/poster.jpg";
+    const ANILIST: &str = "https://s4.anilist.co/file/banner.jpg";
+    let kind = velvet_proto::MediaKind::Movie;
+    let mut card = crate::connections::bare_item("movie:5".into(), kind, "Five".into());
+    card.ids.tmdb = Some(5);
+    card.poster_path = Some(TMDB.into());
+    card.backdrop_path = Some(ANILIST.into());
+    card.landscape_path = Some("https://image.tmdb.org.example.com/ADDONKEY/l.jpg".into());
+    card.clearlogo_path = Some("https://art.example.com/ADDONKEY/logo.png".into());
+    state.db.upsert_catalog_item(&card).await.unwrap();
+    let key = format!(
+        "{}:trending_movies:1",
+        crate::series::FEED_PAGE_CACHE_VERSION
+    );
+    let row = json!({"has_more": false, "items": [card]}).to_string();
+    state.db.kv_set(&key, &row).await.unwrap();
+
+    let (_, details) = media(&state, "movie:5").await;
+    let (_, _, page) = feed(&state, "trending_movies").await;
+    for shown in [&details, &page["items"][0]] {
+        assert_eq!(shown["poster_path"], TMDB, "{shown}");
+        assert_eq!(shown["backdrop_path"], ANILIST, "{shown}");
+        assert!(!shown.to_string().contains("ADDONKEY"), "{shown}");
+    }
 }
 
 /// The addon is edited after its answer was read, while the artwork of that

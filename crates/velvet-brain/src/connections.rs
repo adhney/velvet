@@ -1981,7 +1981,8 @@ async fn cached_similar(state: &BrainState, origin: SimilarOrigin) -> Option<(Si
         .await
         .ok()
         .flatten()?;
-    let set = serde_json::from_str::<SimilarSet>(&raw).ok()?;
+    let mut set = serde_json::from_str::<SimilarSet>(&raw).ok()?;
+    crate::series::proxy_cached_artwork(state, &mut set.items).await;
     let ttl = if set.partial {
         SIMILAR_PARTIAL_TTL_SECS
     } else {

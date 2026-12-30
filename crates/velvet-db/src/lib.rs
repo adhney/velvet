@@ -1918,6 +1918,18 @@ impl VelvetDb {
         &self,
         ids: &[&str],
     ) -> Result<(HashMap<String, MediaItem>, HashSet<String>)> {
+        let (mut items, invalid) = self.get_catalog_items_with_raw_artwork(ids).await?;
+        items.values_mut().for_each(drop_foreign_artwork);
+        Ok((items, invalid))
+    }
+
+    /// [`Self::get_catalog_items_with_invalid`] with artwork URLs as stored.
+    /// Only for a caller that turns them into Brain paths: they can carry the
+    /// keys of a custom addon.
+    pub async fn get_catalog_items_with_raw_artwork(
+        &self,
+        ids: &[&str],
+    ) -> Result<(HashMap<String, MediaItem>, HashSet<String>)> {
         let mut unique = ids.to_vec();
         unique.sort_unstable();
         unique.dedup();
@@ -1940,8 +1952,9 @@ impl VelvetDb {
             while let Some(row) = rows.next().await? {
                 let id: String = row.get(0)?;
                 if let Ok(payload) = row.get::<String>(1)
-                    && let Ok(item) = decode_catalog_item(&payload)
+                    && let Ok(mut item) = serde_json::from_str::<MediaItem>(&payload)
                 {
+                    clear_catalog_progress(&mut item);
                     out.insert(id, item);
                 } else {
                     invalid.insert(id);
@@ -2165,6 +2178,7 @@ impl VelvetDb {
                 .context("catalog rail contains invalid JSON")?;
             for item in &mut rail.items {
                 clear_catalog_progress(item);
+                drop_foreign_artwork(item);
             }
             rails.push(rail);
         }
@@ -2651,7 +2665,7 @@ impl VelvetDb {
         let mut items = Vec::new();
         while let Some(row) = rows.next().await? {
             if let Some(payload) = nullable_text(row.get_value(0)?)
-                && let Ok(item) = serde_json::from_str::<MediaItem>(&payload)
+                && let Ok(item) = decode_catalog_item(&payload)
             {
                 items.push(item);
             }
@@ -2730,7 +2744,7 @@ impl VelvetDb {
         let mut items = Vec::new();
         while let Some(row) = rows.next().await? {
             if let Some(payload) = nullable_text(row.get_value(0)?)
-                && let Ok(item) = serde_json::from_str::<MediaItem>(&payload)
+                && let Ok(item) = decode_catalog_item(&payload)
             {
                 items.push(item);
             }
@@ -5099,14 +5113,39 @@ pub fn is_external_artwork(path: &str) -> bool {
     !path.starts_with('/') || path.starts_with("//")
 }
 
-fn drop_external_artwork(item: &mut MediaItem) {
+/// Image hosts of the built-in catalogs. Their URLs carry no keys, and clients
+/// load them directly while the Brain has no copy (`prewarm_artwork = false`).
+const CATALOG_ARTWORK_ORIGINS: [&str; 7] = [
+    "https://image.tmdb.org/",
+    "https://s1.anilist.co/",
+    "https://s2.anilist.co/",
+    "https://s3.anilist.co/",
+    "https://s4.anilist.co/",
+    "https://media.trakt.tv/",
+    "https://walter.trakt.tv/",
+];
+
+/// External artwork from anywhere but the built-in catalogs. Rows written
+/// before addon artwork was proxied hold such URLs, addon keys included.
+pub fn is_foreign_artwork(path: &str) -> bool {
+    is_external_artwork(path)
+        && !CATALOG_ARTWORK_ORIGINS
+            .iter()
+            .any(|origin| path.starts_with(origin))
+}
+
+fn drop_foreign_artwork(item: &mut MediaItem) {
+    drop_artwork(item, is_foreign_artwork);
+}
+
+fn drop_artwork(item: &mut MediaItem, unwanted: fn(&str) -> bool) {
     for field in [
         &mut item.poster_path,
         &mut item.landscape_path,
         &mut item.backdrop_path,
         &mut item.clearlogo_path,
     ] {
-        field.take_if(|path| is_external_artwork(path));
+        field.take_if(|path| unwanted(path));
     }
 }
 
@@ -5386,6 +5425,7 @@ fn clear_catalog_progress(item: &mut MediaItem) {
 fn decode_catalog_item(payload: &str) -> serde_json::Result<MediaItem> {
     let mut item = serde_json::from_str(payload)?;
     clear_catalog_progress(&mut item);
+    drop_foreign_artwork(&mut item);
     Ok(item)
 }
 
@@ -5455,7 +5495,7 @@ async fn upsert_catalog_items_conn(
         while let Some(row) = rows.next().await? {
             let id: String = row.get(0)?;
             if let Some(payload) = nullable_text(row.get_value(1)?) {
-                match serde_json::from_str::<MediaItem>(&payload) {
+                match decode_catalog_item(&payload) {
                     Ok(parsed) => {
                         existing_map.insert(id, parsed);
                     }
@@ -5486,7 +5526,7 @@ async fn upsert_catalog_items_conn(
         };
         clear_catalog_progress(&mut merged);
         if brain_artwork_only {
-            drop_external_artwork(&mut merged);
+            drop_artwork(&mut merged, is_external_artwork);
         }
         if item.rating_source == Some(velvet_proto::RatingSource::Tmdb)
             && let Some(tmdb) = item.ids.tmdb

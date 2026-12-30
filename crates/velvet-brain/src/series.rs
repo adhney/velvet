@@ -413,9 +413,10 @@ pub(crate) async fn prefer_stored_artwork(state: &BrainState, mut items: Vec<&mu
         .collect();
     let stored = state
         .db
-        .get_catalog_items(&shared)
+        .get_catalog_items_with_raw_artwork(&shared)
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .0;
     for item in &mut items {
         let Some(mut kept) = stored.get(&item.id).cloned() else {
             continue;
@@ -460,10 +461,17 @@ type ArtworkSource = (ArtworkVariant, String, String);
 pub(crate) fn proxy_artwork<'a>(
     items: impl IntoIterator<Item = &'a mut MediaItem>,
 ) -> Vec<ArtworkSource> {
+    proxy_artwork_if(items, velvet_db::is_external_artwork)
+}
+
+fn proxy_artwork_if<'a>(
+    items: impl IntoIterator<Item = &'a mut MediaItem>,
+    wanted: fn(&str) -> bool,
+) -> Vec<ArtworkSource> {
     let mut sources = Vec::new();
     for item in items {
         for (variant, field) in artwork_fields(item) {
-            let Some(url) = field.take_if(|path| velvet_db::is_external_artwork(path)) else {
+            let Some(url) = field.take_if(|path| wanted(path)) else {
                 continue;
             };
             if let Some((path, source)) = crate::brain_artwork_record(variant, &url) {
@@ -473,6 +481,16 @@ pub(crate) fn proxy_artwork<'a>(
         }
     }
     sources
+}
+
+/// For cards of a native page cached earlier: merging once let catalog rows
+/// hand on addon artwork. URLs of the built-in catalogs stay as they are.
+pub(crate) async fn proxy_cached_artwork(state: &BrainState, items: &mut [MediaItem]) {
+    let sources = proxy_artwork_if(items, velvet_db::is_foreign_artwork);
+    for source in &sources {
+        state.defer_artwork(source);
+    }
+    state.persist_artwork_sources(&sources).await;
 }
 
 /// Store addon cards whose artwork went through [`proxy_artwork`], and only
@@ -969,20 +987,21 @@ pub async fn fetch_feed_page(
     let cache_key = format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{page}");
     // Deserialized pages are memoized in memory; `brain_kv` is the durable
     // copy (first read after a restart).
-    let cached =
-        match state.cached_feed_page(&cache_key) {
-            Some(hit) => Some(hit),
-            None => match state.db.kv_get_with_updated_at(&cache_key).await {
-                Ok(Some((raw, updated_at))) => serde_json::from_str::<CachedFeedPage>(&raw)
-                    .ok()
-                    .map(|page_data| {
-                        let page_data = Arc::new(page_data);
-                        state.remember_feed_page(&cache_key, page_data.clone(), updated_at);
-                        (page_data, updated_at)
-                    }),
-                _ => None,
+    let cached = match state.cached_feed_page(&cache_key) {
+        Some(hit) => Some(hit),
+        None => match state.db.kv_get_with_updated_at(&cache_key).await {
+            Ok(Some((raw, updated_at))) => match serde_json::from_str::<CachedFeedPage>(&raw) {
+                Ok(mut page_data) => {
+                    proxy_cached_artwork(state, &mut page_data.items).await;
+                    let page_data = Arc::new(page_data);
+                    state.remember_feed_page(&cache_key, page_data.clone(), updated_at);
+                    Some((page_data, updated_at))
+                }
+                Err(_) => None,
             },
-        };
+            _ => None,
+        },
+    };
     let (has_more, mut items) = match cached {
         Some((page_data, updated_at)) => {
             let mut needs_refresh =
