@@ -17301,6 +17301,291 @@
     return `k-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
   }
 
+
+  /* Some HEVC sources carry no usable decoder configuration in the container, so
+     the remux writes an empty hvcC (8-byte box on modern ffmpeg, or a 31-byte box
+     with numOfArrays=0 on ffmpeg 5.1). hvc1 needs VPS/SPS/PPS in hvcC, or Chromium
+     rejects the stream. Rebuild that record from the first video sample's parameter
+     sets, parsing the unescaped SPS RBSP for accurate PTL/chroma/bit-depth values. */
+  function readU32BE(b, o) {
+    return ((b[o] << 24) >>> 0) + (b[o + 1] << 16) + (b[o + 2] << 8) + b[o + 3];
+  }
+  function writeU32BE(b, o, v) {
+    b[o] = (v >>> 24) & 255;
+    b[o + 1] = (v >>> 16) & 255;
+    b[o + 2] = (v >>> 8) & 255;
+    b[o + 3] = v & 255;
+  }
+  function boxTypeAt(b, o) {
+    return String.fromCharCode(b[o + 4], b[o + 5], b[o + 6], b[o + 7]);
+  }
+  function listMp4Boxes(b, start, end) {
+    const out = [];
+    let a = start;
+    while (a + 8 <= end) {
+      const s = readU32BE(b, a);
+      if (s < 8 || a + s > end) break;
+      out.push([boxTypeAt(b, a), a, s]);
+      a += s;
+    }
+    return out;
+  }
+  function findHevcConfigBox(init) {
+    if (!init || init.byteLength < 16) return null;
+    for (const [t0, o0, s0] of listMp4Boxes(init, 0, init.byteLength)) {
+      if (t0 !== "moov") continue;
+      for (const [t1, o1, s1] of listMp4Boxes(init, o0 + 8, o0 + s0)) {
+        if (t1 !== "trak") continue;
+        let trackId = null;
+        let mdiaBox = null;
+        for (const [t2, o2, s2] of listMp4Boxes(init, o1 + 8, o1 + s1)) {
+          if (t2 === "tkhd" && s2 >= 24) {
+            const ver = init[o2 + 8];
+            const idOff = ver === 1 ? o2 + 28 : o2 + 20;
+            if (idOff + 4 <= o2 + s2) trackId = readU32BE(init, idOff);
+          } else if (t2 === "mdia") {
+            mdiaBox = [o2, s2];
+          }
+        }
+        if (!mdiaBox) continue;
+        const [mo, ms] = mdiaBox;
+        for (const [t3, o3, s3] of listMp4Boxes(init, mo + 8, mo + ms)) {
+          if (t3 !== "minf") continue;
+          for (const [t4, o4, s4] of listMp4Boxes(init, o3 + 8, o3 + s3)) {
+            if (t4 !== "stbl") continue;
+            for (const [t5, o5, s5] of listMp4Boxes(init, o4 + 8, o4 + s4)) {
+              if (t5 !== "stsd" || s5 < 16) continue;
+              for (const [t6, o6, s6] of listMp4Boxes(init, o5 + 16, o5 + s5)) {
+                if ((t6 !== "hvc1" && t6 !== "hev1") || s6 < 86) continue;
+                for (const [t7, o7, s7] of listMp4Boxes(init, o6 + 86, o6 + s6)) {
+                  if (t7 === "hvcC") {
+                    return {
+                      hvccOffset: o7,
+                      hvccSize: s7,
+                      trackId: trackId ?? 1,
+                      parents: [o0, o1, mo, o3, o4, o5, o6],
+                    };
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function hevcConfigIsEmpty(init) {
+    const found = findHevcConfigBox(init);
+    if (!found) return false;
+    // Empty if body < 23 bytes (e.g. 8-byte box) or numOfArrays == 0 (e.g. ffmpeg 5.1 31-byte box).
+    return found.hvccSize < 31 || init[found.hvccOffset + 8 + 22] === 0;
+  }
+
+  function parseHevcSpsForHvcc(sps) {
+    if (!sps || sps.byteLength < 15) return null;
+    // Strip 0x00 0x00 0x03 emulation prevention bytes from NAL payload (after 2-byte header).
+    const rbsp = [];
+    for (let i = 2; i < sps.byteLength; i++) {
+      if (i + 2 < sps.byteLength && sps[i] === 0 && sps[i + 1] === 0 && sps[i + 2] === 3) {
+        rbsp.push(0, 0);
+        i += 2;
+      } else {
+        rbsp.push(sps[i]);
+      }
+    }
+    if (rbsp.length < 13) return null;
+    const maxSubLayersMinus1 = (rbsp[0] >> 1) & 0x07;
+    const temporalIdNesting = rbsp[0] & 0x01;
+    const ptl = Uint8Array.from(rbsp.slice(1, 13));
+
+    let bitPos = 13 * 8;
+    const totalBits = rbsp.length * 8;
+    const readBit = () => {
+      if (bitPos >= totalBits) return -1;
+      const v = (rbsp[bitPos >> 3] >> (7 - (bitPos & 7))) & 1;
+      bitPos++;
+      return v;
+    };
+    const skipBits = (n) => { bitPos += n; };
+    const readUE = () => {
+      let zeros = 0;
+      while (zeros < 32) {
+        const b = readBit();
+        if (b < 0) return -1;
+        if (b === 1) break;
+        zeros++;
+      }
+      if (zeros >= 32) return -1;
+      let val = 0;
+      for (let i = 0; i < zeros; i++) {
+        const b = readBit();
+        if (b < 0) return -1;
+        val = (val << 1) | b;
+      }
+      return ((1 << zeros) - 1) + val;
+    };
+
+    if (maxSubLayersMinus1 > 0) {
+      const subProf = [];
+      const subLvl = [];
+      for (let i = 0; i < maxSubLayersMinus1; i++) {
+        subProf.push(readBit());
+        subLvl.push(readBit());
+      }
+      skipBits((8 - maxSubLayersMinus1) * 2);
+      for (let i = 0; i < maxSubLayersMinus1; i++) {
+        if (subProf[i] === 1) skipBits(88);
+        if (subLvl[i] === 1) skipBits(8);
+      }
+    }
+
+    let chromaFormatIdc = 1;
+    let bitDepthLumaMinus8 = 0;
+    let bitDepthChromaMinus8 = 0;
+    const spsId = readUE();
+    if (spsId >= 0) {
+      const cf = readUE();
+      if (cf >= 0 && cf <= 3) {
+        chromaFormatIdc = cf;
+        if (cf === 3) skipBits(1);
+        const w = readUE();
+        const h = readUE();
+        const confFlag = readBit();
+        if (w >= 0 && h >= 0 && confFlag >= 0) {
+          if (confFlag === 1) {
+            readUE(); readUE(); readUE(); readUE();
+          }
+          const bdl = readUE();
+          const bdc = readUE();
+          if (bdl >= 0 && bdl <= 7) bitDepthLumaMinus8 = bdl;
+          if (bdc >= 0 && bdc <= 7) bitDepthChromaMinus8 = bdc;
+        }
+      }
+    }
+    return { ptl, maxSubLayersMinus1, temporalIdNesting, chromaFormatIdc, bitDepthLumaMinus8, bitDepthChromaMinus8 };
+  }
+
+  function repairEmptyHevcConfig(init, fragment) {
+    try {
+      if (!init || !fragment || init.byteLength < 16 || fragment.byteLength < 16) return init;
+      const found = findHevcConfigBox(init);
+      if (!found) return init;
+      const { hvccOffset, hvccSize, trackId, parents } = found;
+      if (hvccSize >= 31 && init[hvccOffset + 8 + 22] !== 0) return init;
+
+      let moof = null;
+      let sample = null;
+      for (const [t, o, s] of listMp4Boxes(fragment, 0, fragment.byteLength)) {
+        if (t === "moof") moof = [o, s];
+        if (t !== "mdat" || !moof) continue;
+        const [ma, ms] = moof;
+        for (const [t2, a2, s2] of listMp4Boxes(fragment, ma + 8, ma + ms)) {
+          if (t2 !== "traf") continue;
+          let tid = null;
+          let off = null;
+          let defaultSampleSize = 0;
+          for (const [t3, a3] of listMp4Boxes(fragment, a2 + 8, a2 + s2)) {
+            if (t3 === "tfhd") {
+              const fl = (fragment[a3 + 9] << 16) | (fragment[a3 + 10] << 8) | fragment[a3 + 11];
+              tid = readU32BE(fragment, a3 + 12);
+              let p = a3 + 16;
+              if (fl & 0x01) { off = readU32BE(fragment, p) * 2 ** 32 + readU32BE(fragment, p + 4); p += 8; }
+              if (fl & 0x02) p += 4;
+              if (fl & 0x08) p += 4;
+              if (fl & 0x10) { defaultSampleSize = readU32BE(fragment, p); p += 4; }
+            }
+            if (t3 === "trun" && tid === trackId) {
+              const fl = (fragment[a3 + 9] << 16) | (fragment[a3 + 10] << 8) | fragment[a3 + 11];
+              const cnt = readU32BE(fragment, a3 + 12);
+              let q = a3 + 16;
+              let doff = 0;
+              if (fl & 0x01) { doff = readU32BE(fragment, q) | 0; q += 4; }
+              if (fl & 0x04) q += 4;
+              let size = defaultSampleSize;
+              for (let k = 0; k < cnt; k++) {
+                if (fl & 0x100) q += 4;
+                if (fl & 0x200) { size = readU32BE(fragment, q); q += 4; }
+                if (fl & 0x400) q += 4;
+                if (fl & 0x800) q += 4;
+                if (k === 0) break;
+              }
+              if (!size) continue;
+              const base = off !== null ? off : ma;
+              if (base + doff >= 0 && base + doff + size <= fragment.byteLength) {
+                sample = fragment.subarray(base + doff, base + doff + size);
+              }
+            }
+          }
+        }
+        if (sample) break;
+      }
+      if (!sample) return init;
+
+      const nals = { 32: [], 33: [], 34: [] };
+      let q = 0;
+      while (q + 4 <= sample.byteLength) {
+        const L = readU32BE(sample, q);
+        if (!L || q + 4 + L > sample.byteLength) break;
+        const nal = sample.subarray(q + 4, q + 4 + L);
+        const nt = (nal[0] >> 1) & 0x3f;
+        const list = nals[nt];
+        if (list && !list.some((n) => n.byteLength === nal.byteLength && n.every((b, i) => b === nal[i]))) list.push(nal);
+        q += 4 + L;
+      }
+      if (!nals[32].length || !nals[33].length || !nals[34].length) return init;
+      const parsed = parseHevcSpsForHvcc(nals[33][0]);
+      if (!parsed) return init;
+
+      const mkArr = (nt, list) => {
+        const out = new Uint8Array(3 + list.reduce((n, nal) => n + 2 + nal.byteLength, 0));
+        out[0] = 0x80 | nt;
+        out[1] = (list.length >> 8) & 255;
+        out[2] = list.length & 255;
+        let p = 3;
+        for (const nal of list) {
+          out[p] = (nal.byteLength >> 8) & 255;
+          out[p + 1] = nal.byteLength & 255;
+          out.set(nal, p + 2);
+          p += 2 + nal.byteLength;
+        }
+        return out;
+      };
+      const arrays = [mkArr(32, nals[32]), mkArr(33, nals[33]), mkArr(34, nals[34])];
+      const rec = new Uint8Array(23 + arrays.reduce((n, a) => n + a.byteLength, 0));
+      rec[0] = 1;
+      rec.set(parsed.ptl, 1);
+      rec[13] = 0xf0;
+      rec[14] = 0x00;
+      rec[15] = 0xfc;
+      rec[16] = 0xfc | (parsed.chromaFormatIdc & 0x03);
+      rec[17] = 0xf8 | (parsed.bitDepthLumaMinus8 & 0x07);
+      rec[18] = 0xf8 | (parsed.bitDepthChromaMinus8 & 0x07);
+      rec[19] = 0x00;
+      rec[20] = 0x00;
+      rec[21] = (((parsed.maxSubLayersMinus1 + 1) & 0x07) << 3) | ((parsed.temporalIdNesting & 0x01) << 2) | 0x03;
+      rec[22] = 3;
+      let o = 23;
+      for (const a of arrays) { rec.set(a, o); o += a.byteLength; }
+
+      const box = new Uint8Array(8 + rec.byteLength);
+      writeU32BE(box, 0, box.byteLength);
+      box.set([0x68, 0x76, 0x63, 0x43], 4);
+      box.set(rec, 8);
+
+      const delta = box.byteLength - hvccSize;
+      const out = new Uint8Array(init.byteLength + delta);
+      out.set(init.subarray(0, hvccOffset), 0);
+      out.set(box, hvccOffset);
+      out.set(init.subarray(hvccOffset + hvccSize), hvccOffset + box.byteLength);
+      for (const start of parents) writeU32BE(out, start, readU32BE(out, start) + delta);
+      return out;
+    } catch {
+      return init;
+    }
+  }
+
   /* A zero-dependency fMP4 feeder: HLS media playlist → MediaSource, ~30 s ahead. */
 
   function createFeeder(video, { src, mime, vod, startAt, eventDuration = null, wantsPlay, pendingSeek, onBuffered, onReady, onActivity, onFatal, onOutside }) {
@@ -17539,8 +17824,28 @@
             segPromise.catch(() => {});
             parallelSeg = { index: segIdx, promise: segPromise };
           }
-          const bytes = await initPromise;
+          let bytes = new Uint8Array(await initPromise);
           if (!current()) return;
+          if (hevcConfigIsEmpty(bytes)) {
+            let segBuf = null;
+            if (pending && pending.index === next) {
+              segBuf = pending.bytes;
+            } else if (parallelSeg) {
+              // A failed first-segment download (504, 503, network) propagates to the
+              // outer retry instead of appending the unrepaired header.
+              segBuf = await parallelSeg.promise;
+            } else if (next >= 0 && next < playlist.segments.length) {
+              segBuf = await fetchMedia(playlist.segments[next].url, "arrayBuffer");
+              parallelSeg = { index: next, promise: Promise.resolve(segBuf) };
+            } else {
+              // No media segment exists yet (growing Event playlist); defer appending
+              // the empty-hvcC init until segment 0 arrives to repair it.
+              again = 300;
+              return;
+            }
+            if (!current()) return;
+            if (segBuf) bytes = repairEmptyHevcConfig(bytes, new Uint8Array(segBuf));
+          }
           await append(bytes, () => !stopped);
           initUrl = playlist.init;
           if (!current()) return;
@@ -17936,6 +18241,7 @@
         }
 
         let initDone = false;
+        let waitingInitRepair = false;
         let pendingInit = new Uint8Array(0);
         let pendingFrag = new Uint8Array(0);
         let sawMoof = false;
@@ -17969,7 +18275,9 @@
                   look += next.len;
                 }
                 if (hasMdat) {
-                  const combined = concatBytes(pendingInit, acc.subarray(offset, look));
+                  const fragment = acc.subarray(offset, look);
+                  const repaired = repairEmptyHevcConfig(pendingInit, fragment);
+                  const combined = concatBytes(repaired, fragment);
                   pendingInit = new Uint8Array(0);
                   offset = look;
                   const appended = await appendBytes(combined, current);
@@ -17983,6 +18291,10 @@
                       onReady?.();
                     }
                   }
+                } else if (hevcConfigIsEmpty(pendingInit)) {
+                  // Hold the init until the first moof+mdat arrives so an empty
+                  // hvcC can be rebuilt from that fragment's parameter sets.
+                  waitingInitRepair = true;
                 } else {
                   await appendBytes(pendingInit, current);
                   pendingInit = new Uint8Array(0);
@@ -18001,7 +18313,14 @@
             } else if (box.type === "mdat") {
               pendingFrag = concatBytes(pendingFrag, slice);
               if (sawMoof) {
-                const appended = await appendBytes(pendingFrag, current);
+                let toAppend = pendingFrag;
+                if (waitingInitRepair && pendingInit.byteLength > 0) {
+                  const repaired = repairEmptyHevcConfig(pendingInit, pendingFrag);
+                  toAppend = concatBytes(repaired, pendingFrag);
+                  pendingInit = new Uint8Array(0);
+                  waitingInitRepair = false;
+                }
+                const appended = await appendBytes(toAppend, current);
                 pendingFrag = new Uint8Array(0);
                 sawMoof = false;
                 if (!current()) break;
@@ -18035,6 +18354,7 @@
           const { done, value } = await reader.read();
           if (!current()) break;
           if (done) {
+            if (waitingInitRepair) throw new Error("stream ended before the first fragment");
             if (sawMoof && pendingFrag.byteLength > 0) {
               await appendBytes(pendingFrag, current);
               pendingFrag = new Uint8Array(0);
@@ -22766,6 +23086,7 @@
       needsResume,
       audienceRenderKey,
       createFeeder,
+      createStreamFeeder,
       fireSleep,
       get watchState() { return watch; },
       get watchDiag() { return watchDiag; },
@@ -22777,6 +23098,8 @@
       makeVttCue,
       subtitleSearchRequestFor,
       searchOnlineSubtitles,
+      hevcConfigIsEmpty,
+      repairEmptyHevcConfig,
       pokeSubtitles,
       renderWatchTimes,
       setMediaSession,

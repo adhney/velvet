@@ -12883,3 +12883,363 @@ test("an Up Next episode opens with its Play label already fitted, before any de
   assert.equal(label.textContent, "Play on TV · S1 E2");
   assert.match(node("title-play").getAttribute("aria-label"), /^Play on Living Room · S01 · E02/);
 });
+
+
+// ---------------------------------------------------------------------------
+// HEVC empty hvcC repair (8-byte and ffmpeg 5.1 31-byte variants, SPS RBSP,
+// non-track-1 video, failed first-segment retry, stream ending before the first fragment)
+// ---------------------------------------------------------------------------
+
+function u32be(v) {
+  return Uint8Array.from([(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255]);
+}
+function mp4Box(type, ...parts) {
+  const payloadLen = parts.reduce((n, p) => n + p.byteLength, 0);
+  const out = new Uint8Array(8 + payloadLen);
+  out.set(u32be(out.byteLength), 0);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let o = 8;
+  for (const p of parts) { out.set(p, o); o += p.byteLength; }
+  return out;
+}
+function concatU8(...parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.byteLength; }
+  return out;
+}
+// Build a realistic 10-bit HEVC Main 10 Level 5.1 (153) SPS NAL unit with
+// 0x00 0x00 0x03 emulation prevention bytes inside general_constraint_indicator_flags.
+function make10BitHevcSps({ levelIdc = 153, bitDepthMinus8 = 2, chromaFormatIdc = 1 } = {}) {
+  // RBSP bits:
+  // byte 0: vps_id(4)=0, max_sub_layers_minus1(3)=0, temporal_id_nesting(1)=1 -> 0x01
+  // bytes 1..12 (PTL):
+  //   profile_space(2)=0, tier(1)=0, profile_idc(5)=2 (Main 10) -> 0x02
+  //   profile_compat_flags(32) = 0x20 0x00 0x00 0x00
+  //   constraint_indicator_flags(48) = 0xb0 0x00 0x00 0x00 0x00 0x00  (triggers EPB!)
+  //   general_level_idc(8) = levelIdc
+  const bits = [];
+  const pushBits = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >> i) & 1); };
+  const pushUE = (v) => {
+    const code = v + 1;
+    const len = Math.floor(Math.log2(code));
+    for (let i = 0; i < len; i++) bits.push(0);
+    pushBits(code, len + 1);
+  };
+  pushUE(0); // sps_seq_parameter_set_id
+  pushUE(chromaFormatIdc);
+  if (chromaFormatIdc === 3) pushBits(0, 1);
+  pushUE(3840); // pic_width_in_luma_samples
+  pushUE(2160); // pic_height_in_luma_samples
+  pushBits(0, 1); // conformance_window_flag = 0
+  pushUE(bitDepthMinus8); // bit_depth_luma_minus8
+  pushUE(bitDepthMinus8); // bit_depth_chroma_minus8
+  pushBits(1, 1); // trailing bit
+  while (bits.length % 8) bits.push(0);
+  const tail = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let b = 0;
+    for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+    tail.push(b);
+  }
+  const rbsp = [
+    0x01,
+    0x02,
+    0x20, 0x00, 0x00, 0x00,
+    0xb0, 0x00, 0x00, 0x00, 0x00, 0x00,
+    levelIdc,
+    ...tail,
+  ];
+  // Insert emulation prevention 0x03 after every 0x00 0x00 followed by 0x00..0x03
+  const ebsp = [];
+  let zeros = 0;
+  for (const b of rbsp) {
+    if (zeros === 2 && b <= 3) {
+      ebsp.push(0x03);
+      zeros = 0;
+    }
+    ebsp.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  // 2-byte NAL header for SPS (type 33): (33 << 1) = 0x42, 0x01
+  return Uint8Array.from([0x42, 0x01, ...ebsp]);
+}
+function makeHevcInit({ hvccBody, videoTrackId = 1, includeAudioTrack1 = false } = {}) {
+  const tkhd = (id) => {
+    const b = new Uint8Array(84);
+    b.set(u32be(id), 12); // version 0: flags(4) + ctime(4) + mtime(4) + track_ID(4)
+    return mp4Box("tkhd", b);
+  };
+  const hvcc = mp4Box("hvcC", hvccBody);
+  const hvc1 = mp4Box("hvc1", new Uint8Array(78), hvcc);
+  const stsd = mp4Box("stsd", new Uint8Array(4), u32be(1), hvc1);
+  const stbl = mp4Box("stbl", stsd);
+  const minf = mp4Box("minf", stbl);
+  const mdia = mp4Box("mdia", minf);
+  const videoTrak = mp4Box("trak", tkhd(videoTrackId), mdia);
+  const traks = [];
+  if (includeAudioTrack1) {
+    const mp4a = mp4Box("mp4a", new Uint8Array(28));
+    const aStsd = mp4Box("stsd", new Uint8Array(4), u32be(1), mp4a);
+    traks.push(mp4Box("trak", tkhd(1), mp4Box("mdia", mp4Box("minf", mp4Box("stbl", aStsd)))));
+  }
+  traks.push(videoTrak);
+  const ftyp = mp4Box("ftyp", new Uint8Array(12));
+  const moov = mp4Box("moov", ...traks);
+  return concatU8(ftyp, moov);
+}
+function makeHevcFragment({ videoTrackId = 1, sps, includeAudioTrack1 = false } = {}) {
+  const vps = Uint8Array.from([0x40, 0x01, 0x0c, 0x01, 0xff, 0xff]);
+  const pps = Uint8Array.from([0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62]);
+  const lenPref = (nal) => concatU8(u32be(nal.byteLength), nal);
+  const videoSample = concatU8(lenPref(vps), lenPref(sps), lenPref(pps));
+  const audioSample = Uint8Array.from([0xde, 0xad, 0xbe, 0xef]);
+
+  const trafs = [];
+  // Build moof first with placeholder data_offset, then patch exact offset into mdat.
+  const makeTraf = (tid, sampleSize, dataOffset) => {
+    const tfhd = mp4Box("tfhd", Uint8Array.from([0, 0x02, 0x00, 0x00]), u32be(tid));
+    // trun flags: 0x000201 = data-offset-present (0x1) | sample-size-present (0x200)
+    const trun = mp4Box("trun", Uint8Array.from([0, 0x00, 0x02, 0x01]), u32be(1), u32be(dataOffset), u32be(sampleSize));
+    return mp4Box("traf", tfhd, trun);
+  };
+  if (includeAudioTrack1) trafs.push(makeTraf(1, audioSample.byteLength, 0));
+  trafs.push(makeTraf(videoTrackId, videoSample.byteLength, 0));
+  const moofSize = mp4Box("moof", ...trafs).byteLength;
+
+  const realTrafs = [];
+  if (includeAudioTrack1) realTrafs.push(makeTraf(1, audioSample.byteLength, moofSize + 8));
+  const videoDataOff = moofSize + 8 + (includeAudioTrack1 ? audioSample.byteLength : 0);
+  realTrafs.push(makeTraf(videoTrackId, videoSample.byteLength, videoDataOff));
+  const moof = mp4Box("moof", ...realTrafs);
+  const mdatPayload = includeAudioTrack1 ? concatU8(audioSample, videoSample) : videoSample;
+  const mdat = mp4Box("mdat", mdatPayload);
+  return concatU8(moof, mdat);
+}
+
+test("repairEmptyHevcConfig leaves a valid hvcC byte-for-byte unchanged", () => {
+  const { api: h } = loadRemoteHelpers();
+  const validRec = new Uint8Array(28);
+  validRec[0] = 1;
+  validRec[22] = 1; // numOfArrays = 1
+  const init = makeHevcInit({ hvccBody: validRec });
+  assert.equal(h.hevcConfigIsEmpty(init), false);
+  const frag = makeHevcFragment({ sps: make10BitHevcSps() });
+  const out = h.repairEmptyHevcConfig(init, frag);
+  assert.deepEqual(out, init);
+});
+
+test("repairEmptyHevcConfig rebuilds 8-byte empty hvcC with accurate unescaped SPS PTL, level, and 10-bit depth", () => {
+  const { api: h } = loadRemoteHelpers();
+  const sps = make10BitHevcSps({ levelIdc: 153, bitDepthMinus8: 2, chromaFormatIdc: 1 });
+  const init = makeHevcInit({ hvccBody: new Uint8Array(0) }); // 8-byte empty hvcC
+  assert.equal(h.hevcConfigIsEmpty(init), true);
+  const frag = makeHevcFragment({ sps });
+  const out = h.repairEmptyHevcConfig(init, frag);
+  assert.equal(h.hevcConfigIsEmpty(out), false);
+
+  // Locate rebuilt hvcC and verify fields
+  const idx = out.findIndex((_, i) => out[i] === 0x68 && out[i + 1] === 0x76 && out[i + 2] === 0x63 && out[i + 3] === 0x43);
+  assert.ok(idx >= 4);
+  const rec = out.subarray(idx + 4);
+  assert.equal(rec[0], 1, "configurationVersion");
+  assert.equal(rec[1], 0x02, "Main 10 profile_idc");
+  assert.deepEqual([...rec.subarray(6, 12)], [0xb0, 0x00, 0x00, 0x00, 0x00, 0x00], "unescaped constraint flags");
+  assert.equal(rec[12], 153, "general_level_idc (Level 5.1)");
+  assert.equal(rec[16] & 0x03, 1, "chromaFormatIdc 4:2:0");
+  assert.equal(rec[17] & 0x07, 2, "bitDepthLumaMinus8 (10-bit)");
+  assert.equal(rec[18] & 0x07, 2, "bitDepthChromaMinus8 (10-bit)");
+  assert.equal(rec[22], 3, "numOfArrays (VPS, SPS, PPS)");
+  // Verify outer moov box size matches buffer length minus ftyp (20 bytes)
+  const moovSize = ((out[20] << 24) >>> 0) + (out[21] << 16) + (out[22] << 8) + out[23];
+  assert.equal(moovSize, out.byteLength - 20);
+});
+
+test("repairEmptyHevcConfig handles ffmpeg 5.1 31-byte hvcC (numOfArrays === 0) and non-track-1 HEVC video", () => {
+  const { api: h } = loadRemoteHelpers();
+  const sps = make10BitHevcSps({ levelIdc: 93, bitDepthMinus8: 0, chromaFormatIdc: 1 });
+  const empty31Body = new Uint8Array(23);
+  empty31Body[0] = 1;
+  empty31Body[22] = 0; // numOfArrays = 0 -> 31-byte box
+  const init = makeHevcInit({ hvccBody: empty31Body, videoTrackId: 2, includeAudioTrack1: true });
+  assert.equal(h.hevcConfigIsEmpty(init), true);
+  const frag = makeHevcFragment({ videoTrackId: 2, sps, includeAudioTrack1: true });
+  const out = h.repairEmptyHevcConfig(init, frag);
+  assert.equal(h.hevcConfigIsEmpty(out), false);
+
+  const idx = out.findIndex((_, i) => out[i] === 0x68 && out[i + 1] === 0x76 && out[i + 2] === 0x63 && out[i + 3] === 0x43);
+  const rec = out.subarray(idx + 4);
+  assert.equal(rec[12], 93, "general_level_idc from track 2 SPS");
+  assert.equal(rec[17] & 0x07, 0, "8-bit luma");
+  assert.equal(rec[22], 3, "rebuilt VPS/SPS/PPS arrays");
+  const moovSize = ((out[20] << 24) >>> 0) + (out[21] << 16) + (out[22] << 8) + out[23];
+  assert.equal(moovSize, out.byteLength - 20);
+});
+
+function bytesReply(status, bytes) {
+  const u = typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes;
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => null },
+    text: async () => new TextDecoder().decode(u),
+    arrayBuffer: async () => u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength),
+  };
+}
+
+function recordingMediaSource(appended) {
+  class SB extends EventTarget {
+    constructor() { super(); this.updating = false; }
+    get buffered() { return { length: 0, start: () => 0, end: () => 0 }; }
+    appendBuffer(bytes) {
+      appended.push(new Uint8Array(bytes instanceof ArrayBuffer ? bytes : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)));
+      this.updating = true;
+      queueMicrotask(() => { this.updating = false; this.dispatchEvent(new Event("updateend")); });
+    }
+    remove() {}
+  }
+  return class extends EventTarget {
+    constructor() { super(); this.readyState = "open"; this.duration = NaN; setTimeout(() => this.dispatchEvent(new Event("sourceopen")), 0); }
+    addSourceBuffer() { return new SB(); }
+    endOfStream() { this.readyState = "ended"; }
+  };
+}
+
+function fakeVideo() {
+  return {
+    currentTime: 0, paused: true, seeking: false, readyState: 0, src: "",
+    buffered: { length: 0, start: () => 0, end: () => 0 },
+    addEventListener() {}, removeEventListener() {},
+  };
+}
+
+const hvccGlobals = (MediaSource) => ({
+  MediaSource,
+  URL: Object.assign(URL, { createObjectURL: () => "blob:fake", revokeObjectURL: () => {} }),
+});
+
+for (const failure of ["504", "503", "network"]) {
+  test(`segment player retries a failed first-segment download (${failure}) before appending an empty hvcC`, async (t) => {
+    const init = makeHevcInit({ hvccBody: new Uint8Array(0) });
+    const seg = makeHevcFragment({ sps: make10BitHevcSps() });
+    let segCalls = 0;
+    const appended = [];
+    const fetchImpl = async (url) => {
+      const path = String(url).replace(/^https?:\/\/[^/]+/, "").split("?")[0];
+      if (path.endsWith(".m3u8")) {
+        return bytesReply(200, "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg/0.m4s\n#EXT-X-ENDLIST\n");
+      }
+      if (path.endsWith("init.mp4")) return bytesReply(200, init);
+      if (path.endsWith("seg/0.m4s")) {
+        segCalls += 1;
+        if (segCalls === 1) {
+          if (failure === "network") throw new TypeError("Failed to fetch");
+          return bytesReply(Number(failure), "busy");
+        }
+        return bytesReply(200, seg);
+      }
+      return bytesReply(404, "nope");
+    };
+    const { api } = loadRemoteHelpers({ fetchImpl, globals: hvccGlobals(recordingMediaSource(appended)) });
+    const feeder = api.createFeeder(fakeVideo(), {
+      src: "http://127.0.0.1:7420/api/v1/watch/s1/index.m3u8?c=cap",
+      mime: 'video/mp4; codecs="hvc1.2.4.L153.B0,mp4a.40.2"',
+      vod: true, startAt: 0,
+      wantsPlay: () => true, pendingSeek: () => null,
+      onBuffered: () => {}, onReady: () => {}, onActivity: () => {},
+      onFatal: () => {}, onOutside: () => {},
+    });
+    t.after(() => feeder.destroy());
+    const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+    await tick(300);
+    assert.equal(segCalls, 1, "first segment download attempted once");
+    assert.equal(appended.length, 0, "nothing appended while the first segment failed");
+    feeder.poke();
+    for (let i = 0; i < 40 && appended.length < 2; i++) await tick(100);
+    assert.ok(segCalls >= 2, "first segment downloaded again");
+    assert.ok(appended.length >= 1, "init appended after the retry");
+    const first = appended[0];
+    assert.equal(api.hevcConfigIsEmpty(first), false, "appended init has a rebuilt hvcC");
+    assert.ok(first.byteLength > init.byteLength, "rebuilt init is larger than the empty one");
+    feeder.destroy();
+  });
+}
+
+test("stream player falls back to HLS when the stream ends before the first fragment", async (t) => {
+  const init = makeHevcInit({ hvccBody: new Uint8Array(0) });
+  const appended = [];
+  let playlistCalls = 0;
+  const streamCalls = [];
+  const fetchImpl = async (url) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, "").split("?")[0];
+    streamCalls.push(path);
+    if (path.endsWith(".m3u8")) { playlistCalls += 1; return bytesReply(200, "#EXTM3U\n#EXT-X-ENDLIST\n"); }
+    return bytesReply(404, "nope");
+  };
+  let reads = 0;
+  const inlineStream = {
+    controller: new AbortController(),
+    leftover: new Uint8Array(0),
+    reader: {
+      async read() {
+        reads += 1;
+        if (reads === 1) return { done: false, value: init };
+        return { done: true, value: undefined };
+      },
+      cancel: async () => {},
+    },
+  };
+  const { api } = loadRemoteHelpers({ fetchImpl, globals: { ReadableStream, ...hvccGlobals(recordingMediaSource(appended)) } });
+  const feeder = api.createStreamFeeder(fakeVideo(), {
+    streamUrl: "http://127.0.0.1:7420/api/v1/watch/s1/stream.mp4?c=cap",
+    src: "http://127.0.0.1:7420/api/v1/watch/s1/index.m3u8?c=cap",
+    mime: 'video/mp4; codecs="hvc1.2.4.L153.B0,mp4a.40.2"',
+    vod: true, startAt: 0, inlineStream,
+    wantsPlay: () => true, pendingSeek: () => null,
+    onBuffered: () => {}, onReady: () => {}, onActivity: () => {},
+    onFatal: () => {}, onOutside: () => {},
+  });
+  t.after(() => feeder.destroy());
+  const tick = (ms) => new Promise((r) => setTimeout(r, ms));
+  for (let i = 0; i < 30 && playlistCalls === 0; i++) await tick(50);
+  assert.ok(reads >= 2, "stream was read to its end: " + reads + " " + JSON.stringify(streamCalls));
+  assert.ok(playlistCalls >= 1, "HLS fallback requested the playlist");
+  assert.equal(appended.length, 0, "the empty-hvcC init was never appended");
+  feeder.destroy();
+});
+
+test("repairEmptyHevcConfig keeps every distinct VPS, SPS and PPS", () => {
+  const { api } = loadRemoteHelpers();
+  const sps = make10BitHevcSps();
+  const sps2 = make10BitHevcSps({ levelIdc: 150 });
+  const vps = Uint8Array.from([0x40, 0x01, 0x0c, 0x01, 0xff, 0xff]);
+  const pps = Uint8Array.from([0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62]);
+  const lenPref = (nal) => concatU8(u32be(nal.byteLength), nal);
+  const frag = makeHevcFragment({ sps });
+  // Append a second, different SPS (and a duplicate of the first) to the single video sample.
+  const extra = concatU8(lenPref(sps2), lenPref(sps));
+  const mdatAt = frag.findIndex((_, i) => frag[i] === 0x6d && frag[i + 1] === 0x64 && frag[i + 2] === 0x61 && frag[i + 3] === 0x74);
+  const grown = concatU8(frag, extra);
+  const mdatSize = ((frag[mdatAt - 4] << 24) >>> 0) + (frag[mdatAt - 3] << 16) + (frag[mdatAt - 2] << 8) + frag[mdatAt - 1];
+  grown.set(u32be(mdatSize + extra.byteLength), mdatAt - 4);
+  // trun sample size of the video track: last u32 of the fragment before mdat.
+  const sizeAt = mdatAt - 4 - 4;
+  const oldSize = ((frag[sizeAt] << 24) >>> 0) + (frag[sizeAt + 1] << 16) + (frag[sizeAt + 2] << 8) + frag[sizeAt + 3];
+  grown.set(u32be(oldSize + extra.byteLength), sizeAt);
+  const init = makeHevcInit({ hvccBody: new Uint8Array(0) });
+  const out = api.repairEmptyHevcConfig(init, grown);
+  const idx = out.findIndex((_, i) => out[i] === 0x68 && out[i + 1] === 0x76 && out[i + 2] === 0x63 && out[i + 3] === 0x43);
+  const rec = out.subarray(idx + 4);
+  assert.equal(rec[22], 3);
+  let p = 23;
+  const counts = {};
+  for (let a = 0; a < rec[22]; a++) {
+    const n = (rec[p + 1] << 8) | rec[p + 2];
+    counts[rec[p] & 0x3f] = n;
+    p += 3;
+    for (let k = 0; k < n; k++) p += 2 + ((rec[p] << 8) | rec[p + 1]);
+  }
+  assert.deepEqual(counts, { 32: 1, 33: 2, 34: 1 });
+  assert.equal(p, rec.byteLength);
+  void vps; void pps;
+});
