@@ -250,25 +250,9 @@ impl VelvetDb {
                 return Ok(CommitDecision::Expired);
             }
             let epoch = match epoch_of {
-                Some(key) => {
-                    let mut rows = conn
-                        .prepare_cached(
-                            "SELECT epoch FROM playheads WHERE viewer_id = ?1 AND title_key = ?2 \
-                             AND season_num = ?3 AND unit_num = ?4",
-                        )
-                        .await?
-                        .query((
-                            key.viewer_id.clone(),
-                            key.title_key.clone(),
-                            key.season_num,
-                            key.unit_num,
-                        ))
-                        .await?;
-                    match rows.next().await? {
-                        Some(row) => Some(row.get::<i64>(0)?),
-                        None => None,
-                    }
-                }
+                Some(key) => crate::works::playheads::select_by_key(&conn, &self.cache, key)
+                    .await?
+                    .map(|lease| lease.epoch),
                 None => None,
             };
             let diff = check(&plan, epoch);

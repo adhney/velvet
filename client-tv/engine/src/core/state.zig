@@ -2324,6 +2324,14 @@ pub const AppState = struct {
         const old_key_len = old_key.len;
         var old_key_copy: [96]u8 = undefined;
         @memcpy(old_key_copy[0..old_key_len], old_key);
+        // Addon shelves arrive one addon at a time, so a list is remembered by its id, not its place.
+        var list_id_buf: [96]u8 = undefined;
+        const list_id = if (self.categoryAt(.lists, self.list_idx)) |cat| blk: {
+            const n = @min(cat.id.len, list_id_buf.len);
+            @memcpy(list_id_buf[0..n], cat.id[0..n]);
+            break :blk list_id_buf[0..n];
+        } else "";
+        const list_section = self.section;
         const cat = try json_parse.parseDiscovery(self.allocator, json_bytes);
         const prev_sections = self.drawerSections();
         const on_profiles = self.household.available() and self.drawer_idx == prev_sections.len;
@@ -2365,18 +2373,34 @@ pub const AppState = struct {
         }
         self.genre_idx = @min(self.genre_idx, self.categoryCount(.genres) -| 1);
         self.list_idx = @min(self.list_idx, self.categoryCount(.lists) -| 1);
+        if (self.section == list_section) self.reanchorList(list_id);
         self.trending_strip_idx = @min(self.trending_strip_idx, self.categoryCount(.trending) -| 1);
         self.popular_strip_idx = @min(self.popular_strip_idx, self.categoryCount(.popular) -| 1);
         self.maybeApplyLibraryLanding();
         if (self.screen_mode == .browse and self.section.isBrowsable()) self.ensureValidBrowseFocus();
         // When a tab promotion (Anime This Season / Studios, Movies Studios, Series Networks)
-        // arrives or leaves asynchronously after mount, refresh the active feed if its key changed:
-        // now on Browse, or on the way back when Details / Seasons covers it.
-        if (self.section.isBrowsable() and (self.tab == .trending or self.tab == .popular)) {
+        // arrives or leaves asynchronously after mount, or the selected list is gone, refresh the
+        // active feed if its key changed: now on Browse, or on the way back when Details / Seasons
+        // covers it.
+        if (self.section.isBrowsable() and (self.tab == .trending or self.tab == .popular or self.tab == .lists)) {
             var new_key_buf: [96]u8 = undefined;
             const new_key = self.desiredFeedKey(&new_key_buf);
             if (new_key.len > 0 and !std.mem.eql(u8, old_key_copy[0..old_key_len], new_key)) {
                 if (self.screen_mode == .browse) self.requestFeed(1, false) else self.browse_feed_stale = true;
+            }
+        }
+    }
+
+    /// Keep the list `id` selected wherever the new catalog puts it. A list that is gone leaves
+    /// the selection at its old place.
+    fn reanchorList(self: *AppState, id: []const u8) void {
+        if (id.len == 0) return;
+        var it = self.categories(.lists);
+        var n: usize = 0;
+        while (it.next()) |cat| : (n += 1) {
+            if (std.mem.eql(u8, cat.id, id)) {
+                self.list_idx = n;
+                return;
             }
         }
     }
@@ -2390,7 +2414,7 @@ pub const AppState = struct {
         const previous = if (self.focusedEpisode()) |ep| ep.episode else null;
         switch (payload) {
             .detail => |*d| {
-                if (!self.seriesMatches(d.item.id, d.item.ids.tmdb orelse 0, d.request_media_id)) {
+                if (!self.seriesMatches(d.item.id, d.item.ids.tmdb orelse 0, d.item.ids.imdb, d.request_media_id)) {
                     payload.deinit(self.allocator);
                     return;
                 }
@@ -2431,6 +2455,8 @@ pub const AppState = struct {
                 // spine's native id, so season switches, plays and progress are all work-native.
                 const adopt_native = d.work_native and !requested_native and isNativeWorkId(d.item.id);
                 const is_native_work = requested_native or d.work_native;
+                // Likewise an IMDb-only card continues under the TMDb id its show turned out to have.
+                const adopt_tmdb = !is_native_work and parseImdbId(requested_id) != null and parseTrailingId(d.item.id) != 0;
                 // Native details keep `tmdb_id = 0` even when a confirmed TMDb alias exists on the
                 // work, so season switches stay on `load_work_season`. A legacy fallback detail
                 // (no AniList match) takes the card's TMDb id.
@@ -2448,7 +2474,7 @@ pub const AppState = struct {
                 self.series.active_season = d.active_season;
                 self.series.tmdb_id = tmdb;
                 if (is_native_work) self.series.work_id = d.item.work_id;
-                if (adopt_native) {
+                if (adopt_native or adopt_tmdb) {
                     self.series.setMediaId(d.item.id);
                 } else if (keep_id_len > 0) {
                     self.series.media_id_buf = keep_id_buf;
@@ -2485,6 +2511,8 @@ pub const AppState = struct {
                     if (!mediaIdsMatch(series_item_id, self.series.mediaId())) {
                         self.mirrorTitleWatched(series_item_id, series_item_watched);
                     }
+                    // The card it was opened from keeps its IMDb-only id until its shelf reloads.
+                    if (adopt_tmdb) self.mirrorTitleWatched(requested_id, series_item_watched);
                 }
                 if (previous_arrival == null and arrival != null and arrival.?.season != self.series.active_season) {
                     self.selectSeason(arrival.?.season);
@@ -8697,7 +8725,13 @@ pub const AppState = struct {
         var buf: [256]u8 = undefined;
         var fbs: std.Io.Writer = .fixed(&buf);
         const w = &fbs;
-        if (self.series.tmdb_id == 0) {
+        const imdb = parseImdbId(self.series.mediaId());
+        if (self.series.tmdb_id == 0 and imdb != null and !std.mem.startsWith(u8, self.series.mediaId(), "anime:")) {
+            // An addon card known only by its IMDb id: the Brain finds the show, and its answer names it.
+            w.print("{{\"cmd\":\"load_series\",\"imdb_id\":\"{s}\",\"media_id\":", .{imdb.?}) catch return;
+            std.json.Stringify.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
+            w.writeAll("}") catch return;
+        } else if (self.series.tmdb_id == 0) {
             // Work-native anime (`al:<id>` / `work:<id>`): NEVER emit `load_series` with a bogus TMDb id.
             w.writeAll("{\"cmd\":\"load_work\",\"media_id\":") catch return;
             std.json.Stringify.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
@@ -8706,6 +8740,8 @@ pub const AppState = struct {
             }
             if (self.series.fallback_tmdb_id > 0) {
                 w.print(",\"tmdb_id\":{d}", .{self.series.fallback_tmdb_id}) catch return;
+            } else if (imdb) |id| {
+                w.print(",\"imdb_id\":\"{s}\"", .{id}) catch return;
             }
             w.writeAll("}") catch return;
         } else {
@@ -8759,8 +8795,12 @@ pub const AppState = struct {
         if (self.section.isBrowsable()) self.requestFeed(1, false);
     }
 
-    fn seriesMatches(self: *const AppState, media_id: []const u8, tmdb: u64, request_id: ?[]const u8) bool {
+    fn seriesMatches(self: *const AppState, media_id: []const u8, tmdb: u64, imdb: ?[]const u8, request_id: ?[]const u8) bool {
         if (self.screen_mode != .series_detail) return false;
+        // A show asked for by IMDb id is answered under its TMDb id, with the asked id among its `ids`.
+        if (parseImdbId(self.series.mediaId())) |asked| {
+            if (imdb) |answered| if (std.mem.eql(u8, asked, answered)) return true;
+        }
         if (self.series.media_id_len == 0 and self.series.tmdb_id == 0) return true;
         if (tmdb != 0 and tmdb == self.series.tmdb_id) return true;
         // A legacy anime card's legacy-fallback detail may answer as `series:<tmdb>`.
@@ -8983,6 +9023,11 @@ pub const AppState = struct {
         if (self.series.tmdb_id == 0) {
             var fbs: std.Io.Writer = .fixed(&buf);
             const w = &fbs;
+            if (parseImdbId(self.series.mediaId())) |imdb| {
+                w.print("{{\"cmd\":\"load_season\",\"imdb_id\":\"{s}\",\"season\":{d}}}", .{ imdb, season }) catch return;
+                self.pushCommand(fbs.buffered());
+                return;
+            }
             w.writeAll("{\"cmd\":\"load_work_season\",\"media_id\":") catch return;
             std.json.Stringify.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
             w.print(",\"season\":{d}}}", .{season}) catch return;
@@ -11668,6 +11713,18 @@ pub fn parseTrailingId(s: []const u8) u64 {
     const rest = s[colon + 1 ..];
     if (rest.len == 0) return 0;
     return std.fmt.parseInt(u64, rest, 10) catch 0;
+}
+
+/// The `tt…` of an episodic card known only by its IMDb id (`series:tt0944947`, as addon catalogs list them).
+pub fn parseImdbId(s: []const u8) ?[]const u8 {
+    const colon = std.mem.findScalar(u8, s, ':') orelse return null;
+    for ([_][]const u8{ "series", "anime", "tv", "show" }) |prefix| {
+        if (std.mem.eql(u8, s[0..colon], prefix)) break;
+    } else return null;
+    const id = s[colon + 1 ..];
+    if (!std.mem.startsWith(u8, id, "tt") or id.len < 3 or id.len > 14) return null;
+    for (id[2..]) |c| if (!std.ascii.isDigit(c)) return null;
+    return id;
 }
 
 /// Largest prefix length <= max that ends on a UTF-8 boundary.

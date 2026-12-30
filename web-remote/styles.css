@@ -3371,6 +3371,10 @@ button {
 .shelf-chips .chip.quiet {
   position: relative;
   min-height: 44px;
+  max-inline-size: min(64vw, 320px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 0 14px;
   border: 0;
   border-radius: 0;
@@ -4252,6 +4256,56 @@ button {
   accent-color: var(--dye-with);
 }
 .profile-library-item.is-disabled { opacity: 0.65; }
+/* Addon catalogs: the library rows without their boxes, one hairline apart, under quiet headings. */
+.addon-catalogs {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.addon-catalogs-legend {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 0;
+  color: var(--body);
+  font: 600 13px/1.4 var(--font-body);
+}
+.addon-catalogs-count { color: var(--muted); font: 500 12px/1.4 var(--font-mono); font-variant-numeric: tabular-nums; }
+.addon-catalogs-error { scroll-margin: 12px; }
+.addon-catalogs-error:empty { display: none; }
+.addon-catalogs-error:not(:empty) { margin-top: 8px; }
+.addon-catalogs-group { min-width: 0; }
+.addon-catalogs-heading { margin: 12px 0 0; color: var(--muted); font: 600 12px/1.4 var(--font-body); }
+.addon-catalogs .profile-library-item {
+  gap: 12px;
+  padding: 8px 2px;
+  border: 0;
+  border-bottom: 1px solid var(--hairline);
+  border-radius: 0;
+  background: transparent;
+}
+/* The last row on show: a folded list hides others behind it. */
+.addon-catalogs .profile-library-item:not(:has(~ .profile-library-item:not([hidden]))) { border-bottom: 0; }
+.addon-catalog-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+/* Only a save the viewer would wait for says so. */
+.addon-catalog-saving { margin-right: 3px; color: var(--muted); opacity: 0; }
+.profile-library-item:not([data-saving="true"]) .addon-catalog-saving { animation: none; }
+.profile-library-item[data-saving="true"] .addon-catalog-saving { opacity: 1; transition: opacity 160ms var(--ease-out) 300ms; }
+.addon-catalogs-toggle { min-height: 44px; }
 .profile-library-meta { margin-left: auto; color: var(--muted); font: 500 12px/1.2 var(--font-mono); }
 .profile-pin-status { margin: 0; color: var(--body); font: 500 13px/1.4 var(--font-mono); }
 .profile-pin-bar { margin-top: 0; }

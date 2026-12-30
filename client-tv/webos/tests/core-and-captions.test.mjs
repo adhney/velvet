@@ -836,6 +836,17 @@ test("Brain helpers compose Search HomeSnapshot, merge Discovery lanes, and adap
   ));
   assert.equal(merged.categories.length, 3);
 
+  // Custom addon shelves survive the anime merge, whether or not the anime catalog repeats them.
+  const addonShelf = { id: "addoncat:lists:anime:cours", section: "anime", group: "list", label: "Cours" };
+  for (const anime of [[addonShelf], []]) {
+    const withAddons = JSON.parse(mergeDiscoveryPayloads(
+      JSON.stringify({ categories: [{ id: "popular_anime", section: "anime", group: "list", label: "Popular" }, addonShelf] }),
+      JSON.stringify({ categories: [{ id: "lens:films", section: "anime", group: "list", label: "Films" }, ...anime] }),
+      null,
+    ));
+    assert.deepEqual(withAddons.categories.map((c) => c.id), ["popular_anime", "addoncat:lists:anime:cours", "lens:films"]);
+  }
+
   const adapted = JSON.parse(adaptWorkDetailToSeries(JSON.stringify({
     work_id: 117,
     active_work_id: 118,

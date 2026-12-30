@@ -3,7 +3,7 @@
 Start with what you already use. These guides explain what you can keep, what Velvet adds, and what you need to connect.
 
 - **[AIOStreams and Usenet](for-users/AIOSTREAMS.md)** — Connect your existing setup, check one stream and troubleshoot playback without sharing private links.
-- **[Stremio users](for-users/STREMIO.md)** — Bring compatible stream and subtitle addons into Velvet, with setup handled on your home computer.
+- **[Stremio users](for-users/STREMIO.md)** — Bring compatible stream, subtitle, and catalog addons into Velvet, with setup handled on your home computer.
 - **[Debrid users](for-users/DEBRID.md)** — Connect your existing account to Velvet's browsing and playback experience.
 - **[Jellyfin users](for-users/JELLYFIN.md)** — Keep your Jellyfin server and play its library through Velvet.
 - **[Plex users](for-users/PLEX.md)** — Connect your Plex library alongside your other sources.

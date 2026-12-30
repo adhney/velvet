@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod imdb;
 pub mod local;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -219,6 +220,8 @@ struct DbCache {
     /// Lazy, versioned view of the committed title and recall corpus.
     search: works::search::SearchCache,
     lenses: lenses::LensViewCache,
+    /// TMDb ids of titles known by IMDb id (see [`imdb::ImdbIndex`]).
+    imdb: imdb::ImdbIndex,
     /// Set while a COMMIT is in flight until its cache publish ran. Still set
     /// when the next holder takes the connection lock means the holder was
     /// cancelled mid-commit: the caches are reloaded from disk.
@@ -356,26 +359,36 @@ impl DbCache {
     /// `season = -1` row; TV/Anime pick the newest row across the exact id
     /// and its `series:` / `anime:` / `tv:` aliases (ties: exact, series, anime, tv).
     /// Only TMDb-namespaced ids get aliases: `al:206814` never borrows the
-    /// progress of the unrelated TMDb show `series:206814`.
+    /// progress of the unrelated TMDb show `series:206814`. A title known by
+    /// both an IMDb and a TMDb id has the rows of both.
     fn latest_progress(
         &self,
         map: &HashMap<String, Vec<WatchProgress>>,
         id: &str,
         kind: MediaKind,
     ) -> Option<WatchProgress> {
+        let linked = self.linked_spellings(id);
         if kind == MediaKind::Movie {
-            let mut progress = map
-                .get(id)?
-                .iter()
-                .find(|r| r.season.is_none() && r.episode.is_none())?
-                .clone();
+            let mut best: Option<&WatchProgress> = None;
+            for key in std::iter::once(id).chain(linked.iter().map(String::as_str)) {
+                for row in map.get(key).into_iter().flatten() {
+                    if row.season.is_none()
+                        && row.episode.is_none()
+                        && best.is_none_or(|b| row.last_played > b.last_played)
+                    {
+                        best = Some(row);
+                    }
+                }
+            }
+            let mut progress = best?.clone();
             self.normalize_watched(&mut progress, None);
             return Some(progress);
         }
-        let aliases: Vec<String> = match show_alias_raw(id) {
+        let mut aliases: Vec<String> = match show_alias_raw(id) {
             Some(raw) => show_progress_ids(raw),
             None => Vec::new(),
         };
+        aliases.extend(linked);
         let mut best: Option<&WatchProgress> = None;
         for key in std::iter::once(id).chain(aliases.iter().map(String::as_str)) {
             for row in map.get(key).into_iter().flatten() {
@@ -388,6 +401,19 @@ impl DbCache {
         self.normalize_watched(&mut progress, None);
         self.normalize_watched(&mut progress, Some(kind));
         Some(progress)
+    }
+
+    /// Most recent history removal of a title, under any of its keys.
+    fn tombstone(&self, media_id: &str) -> Option<DateTime<Utc>> {
+        let tombstones = read(&self.tombstones);
+        if tombstones.is_empty() {
+            return None;
+        }
+        self.title_keys(media_id)
+            .iter()
+            .filter_map(|key| tombstones.get(key))
+            .max()
+            .copied()
     }
 
     fn invalidate_rails(&self) {
@@ -485,6 +511,7 @@ impl VelvetDb {
             this.migrate().await?;
             this.load_caches().await?;
             this.reconcile_works().await?;
+            this.know_stored_titles().await?;
             return Ok(this);
         }
         // SQLite takes UTF-8 names on Windows, and snapshots are named in it.
@@ -584,6 +611,7 @@ impl VelvetDb {
         drop(open_databases);
         this.load_caches().await?;
         this.reconcile_works().await?;
+        this.know_stored_titles().await?;
         // Connect the bulk writer only after migrations so it never caches a
         // pre-migration schema.
         *this.bulk.conn.lock().await = Some(connect_bulk(&lease).await?);
@@ -1050,6 +1078,7 @@ impl VelvetDb {
     }
 
     pub async fn upsert_watch_progress(&self, progress: &WatchProgress) -> Result<u64> {
+        self.know_title(&progress.media_id).await?;
         let conn = self.lock_write_conn().await?;
         self.upsert_watch_progress_locked(&conn, progress).await
     }
@@ -1172,8 +1201,7 @@ impl VelvetDb {
         progress: &WatchProgress,
     ) -> Result<u64> {
         viewer::writable(conn, &viewer::current()).await?;
-        let title_key = canonical_history_key(&progress.media_id);
-        if let Some(&cleared_through) = read(&self.cache.tombstones).get(&title_key)
+        if let Some(cleared_through) = self.cache.tombstone(&progress.media_id)
             && progress.last_played <= cleared_through
         {
             return Ok(0);
@@ -1228,23 +1256,19 @@ impl VelvetDb {
         if items.is_empty() {
             return Ok(0);
         }
+        if let Some(item) = items.iter().find(|p| imdb::is_imdb_only(&p.media_id)) {
+            self.know_title(&item.media_id).await?;
+        }
         let conn = self.lock_write_conn().await?;
         viewer::writable(&conn, &viewer::current()).await?;
-        let eligible: Vec<&WatchProgress> = {
-            let map = read(&self.cache.tombstones);
-            if map.is_empty() {
-                items.iter().collect()
-            } else {
-                items
-                    .iter()
-                    .filter(|progress| {
-                        let key = canonical_history_key(&progress.media_id);
-                        map.get(&key)
-                            .is_none_or(|&cleared_through| progress.last_played > cleared_through)
-                    })
-                    .collect()
-            }
-        };
+        let eligible: Vec<&WatchProgress> = items
+            .iter()
+            .filter(|progress| {
+                self.cache
+                    .tombstone(&progress.media_id)
+                    .is_none_or(|cleared_through| progress.last_played > cleared_through)
+            })
+            .collect();
         if eligible.is_empty() {
             return Ok(0);
         }
@@ -1253,7 +1277,7 @@ impl VelvetDb {
             .context("failed to begin watch progress batch transaction")?;
         let mut bridge = works::LegacyBridge::new();
         let result: Result<(u64, Vec<&WatchProgress>)> = async {
-            let fence = works::playheads::ReceiptFence::scan(&conn).await?;
+            let fence = works::playheads::ReceiptFence::scan(&conn, &self.cache).await?;
             let mut changed = 0u64;
             let mut written = Vec::new();
             // Choose one winner per unit before writing. Compare with committed
@@ -1261,7 +1285,10 @@ impl VelvetDb {
             // cannot demote a tie. Live edits use a separate write path.
             let mut winners = Vec::<&WatchProgress>::new();
             let mut indices = HashMap::new();
-            for row in eligible.into_iter().filter(|p| fence.admits(p)) {
+            for row in eligible
+                .into_iter()
+                .filter(|p| fence.admits(p, &self.cache))
+            {
                 let key = (&row.media_id, row.season, row.episode);
                 let index = *indices.entry(key).or_insert(winners.len());
                 if index == winners.len() {
@@ -1315,15 +1342,16 @@ impl VelvetDb {
 
     /// Most recent history-removal cutoff for `media_id`'s title, if any.
     pub fn history_tombstone(&self, media_id: &str) -> Option<DateTime<Utc>> {
-        let key = canonical_history_key(media_id);
-        read(&self.cache.tombstones).get(&key).copied()
+        self.cache.tombstone(media_id)
     }
 
     /// Every stored progress row of `media_id`'s title across its spellings
-    /// (`series:` / `anime:` / `tv:` aliases), as stored (not normalized).
+    /// (`series:` / `anime:` / `tv:` aliases, and its IMDb id), as stored (not
+    /// normalized).
     pub fn title_watch_progress(&self, media_id: &str) -> Vec<WatchProgress> {
         let map = read(&self.cache.progress);
-        title_spellings(media_id)
+        self.cache
+            .spellings(media_id)
             .iter()
             .filter_map(|s| map.get(s))
             .flatten()
@@ -1423,7 +1451,7 @@ impl VelvetDb {
         type UnitCoord = (Option<u16>, Option<u16>);
         let targets: HashSet<UnitCoord> = units.iter().copied().collect();
         let mut targets_by_spelling: HashMap<String, HashSet<UnitCoord>> = HashMap::new();
-        for spelling in title_spellings(media_id) {
+        for spelling in self.cache.spellings(media_id) {
             targets_by_spelling
                 .entry(spelling)
                 .or_default()
@@ -1467,7 +1495,7 @@ impl VelvetDb {
                         let Ok(tmdb) = alias.external_id.parse::<u64>() else {
                             continue;
                         };
-                        let legacy_spellings = title_spellings(&format!("series:{tmdb}"));
+                        let legacy_spellings = self.cache.spellings(&format!("series:{tmdb}"));
                         let map = read(&self.cache.progress);
                         for spelling in legacy_spellings {
                             for row in map.get(&spelling).into_iter().flatten() {
@@ -1626,19 +1654,20 @@ impl VelvetDb {
     /// (matching `series:<id>`, `anime:<id>`, and legacy `tv:<id>`), ordered by
     /// season then episode.
     pub async fn series_watch_progress(&self, tmdb_id: u64) -> Result<Vec<WatchProgress>> {
-        let map = read(&self.cache.progress);
-        let mut out: Vec<WatchProgress> = [
-            format!("series:{tmdb_id}"),
-            format!("anime:{tmdb_id}"),
-            format!("tv:{tmdb_id}"),
-        ]
-        .iter()
-        .filter_map(|id| map.get(id))
-        .flatten()
-        .filter(|r| r.season.is_some() && r.episode.is_some())
-        .cloned()
-        .collect();
-        drop(map);
+        self.show_watch_progress(&tmdb_id.to_string()).await
+    }
+
+    /// [`Self::series_watch_progress`] by the raw id that follows `series:`:
+    /// a TMDb number, or `tt…` for a show known only by its IMDb id. Rows under
+    /// the show's other id are included.
+    pub async fn show_watch_progress(&self, raw_id: &str) -> Result<Vec<WatchProgress>> {
+        let media_id = format!("series:{raw_id}");
+        self.know_title(&media_id).await?;
+        let mut out: Vec<WatchProgress> = self
+            .title_watch_progress(&media_id)
+            .into_iter()
+            .filter(|r| r.season.is_some() && r.episode.is_some())
+            .collect();
         out.sort_by_key(|p| (p.season, p.episode));
         for p in &mut out {
             self.normalize_watched(p, None);
@@ -1685,6 +1714,9 @@ impl VelvetDb {
 
     /// Attach the latest watch progress to every item using batched queries.
     pub async fn attach_latest_progress(&self, items: &mut [MediaItem]) -> Result<()> {
+        if let Some(item) = items.iter().find(|i| imdb::is_imdb_only(&i.id)) {
+            self.know_title(&item.id).await?;
+        }
         self.attach_latest_progress_now(items);
         Ok(())
     }
@@ -1719,7 +1751,15 @@ impl VelvetDb {
         let conn = self.lock_write_conn().await?;
         let items = std::slice::from_ref(item);
         if !works::catalog_may_promote(&self.cache, items) {
-            upsert_catalog_items_conn(&conn, items, &Utc::now().to_rfc3339(), &observed_at).await?;
+            upsert_catalog_items_conn(
+                &conn,
+                &self.cache,
+                items,
+                &Utc::now().to_rfc3339(),
+                &observed_at,
+                false,
+            )
+            .await?;
             return Ok(());
         }
         // A tv-domain legacy title: decide anime promotion from the merged
@@ -1728,9 +1768,15 @@ impl VelvetDb {
             .await
             .context("failed to begin catalog upsert")?;
         let result = async {
-            let merged =
-                upsert_catalog_items_conn(&conn, items, &Utc::now().to_rfc3339(), &observed_at)
-                    .await?;
+            let merged = upsert_catalog_items_conn(
+                &conn,
+                &self.cache,
+                items,
+                &Utc::now().to_rfc3339(),
+                &observed_at,
+                false,
+            )
+            .await?;
             works::promote_catalog_domains(&conn, &self.cache, &merged).await
         }
         .await;
@@ -1762,29 +1808,77 @@ impl VelvetDb {
         items: &[MediaItem],
         observed_at: DateTime<Utc>,
     ) -> Result<Vec<MediaItem>> {
+        let merged = self.upsert_catalog_page(items, observed_at, None).await?;
+        Ok(merged.unwrap_or_default())
+    }
+
+    /// [`Self::upsert_catalog_items_observed`] for cards of a custom addon,
+    /// together with the `artwork:src:*` rows their Brain artwork paths need.
+    /// All of it is written, or, when `current` turns false before the commit,
+    /// none of it, and the answer is `None`. Artwork of another host never
+    /// stays in these rows: its URL can carry the addon's keys.
+    pub async fn upsert_addon_catalog_items(
+        &self,
+        items: &[MediaItem],
+        artwork_sources: &[(String, String)],
+        observed_at: DateTime<Utc>,
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Option<Vec<MediaItem>>> {
+        let addon = AddonCatalogWrite {
+            artwork_sources,
+            current,
+        };
+        self.upsert_catalog_page(items, observed_at, Some(addon))
+            .await
+    }
+
+    async fn upsert_catalog_page(
+        &self,
+        items: &[MediaItem],
+        observed_at: DateTime<Utc>,
+        addon: Option<AddonCatalogWrite<'_>>,
+    ) -> Result<Option<Vec<MediaItem>>> {
+        let is_current = || addon.as_ref().is_none_or(|addon| (addon.current)());
         if items.is_empty() {
-            return Ok(Vec::new());
+            return Ok(is_current().then(Vec::new));
         }
         let observed_at = observed_at.to_rfc3339();
         let conn = self.lock_write_conn().await?;
+        if !is_current() {
+            return Ok(None);
+        }
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin catalog upsert")?;
         let result = async {
-            let merged =
-                upsert_catalog_items_conn(&conn, items, &Utc::now().to_rfc3339(), &observed_at)
-                    .await?;
+            let now = Utc::now().to_rfc3339();
+            if let Some(addon) = &addon {
+                insert_kv_if_absent(&conn, addon.artwork_sources, &now).await?;
+            }
+            let merged = upsert_catalog_items_conn(
+                &conn,
+                &self.cache,
+                items,
+                &now,
+                &observed_at,
+                addon.is_some(),
+            )
+            .await?;
             let pending = works::promote_catalog_domains(&conn, &self.cache, &merged).await?;
             Ok::<_, anyhow::Error>((merged, pending))
         }
         .await;
         match result {
+            Ok(_) if !is_current() => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Ok(None)
+            }
             Ok((merged, pending)) => {
                 self.commit_and_publish(&conn, "failed to commit catalog upsert", || {
                     pending.publish(&self.cache)
                 })
                 .await?;
-                Ok(merged)
+                Ok(Some(merged))
             }
             Err(err) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
@@ -1824,6 +1918,18 @@ impl VelvetDb {
         &self,
         ids: &[&str],
     ) -> Result<(HashMap<String, MediaItem>, HashSet<String>)> {
+        let (mut items, invalid) = self.get_catalog_items_with_raw_artwork(ids).await?;
+        items.values_mut().for_each(drop_foreign_artwork);
+        Ok((items, invalid))
+    }
+
+    /// [`Self::get_catalog_items_with_invalid`] with artwork URLs as stored.
+    /// Only for a caller that turns them into Brain paths: they can carry the
+    /// keys of a custom addon.
+    pub async fn get_catalog_items_with_raw_artwork(
+        &self,
+        ids: &[&str],
+    ) -> Result<(HashMap<String, MediaItem>, HashSet<String>)> {
         let mut unique = ids.to_vec();
         unique.sort_unstable();
         unique.dedup();
@@ -1846,8 +1952,9 @@ impl VelvetDb {
             while let Some(row) = rows.next().await? {
                 let id: String = row.get(0)?;
                 if let Ok(payload) = row.get::<String>(1)
-                    && let Ok(item) = decode_catalog_item(&payload)
+                    && let Ok(mut item) = serde_json::from_str::<MediaItem>(&payload)
                 {
+                    clear_catalog_progress(&mut item);
                     out.insert(id, item);
                 } else {
                     invalid.insert(id);
@@ -1902,7 +2009,7 @@ impl VelvetDb {
             .context("failed to begin home rail transaction")?;
         let mut promoted = works::PendingIndex::default();
         let result: Result<()> = async {
-            let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now, &now).await?;
+            let merged_items = upsert_catalog_items_conn(&conn, &self.cache, &rail.items, &now, &now, false).await?;
             promoted = works::promote_catalog_domains(&conn, &self.cache, &merged_items).await?;
             let merged_rail = HomeRail {
                 items: merged_items,
@@ -1975,7 +2082,7 @@ impl VelvetDb {
             .context("failed to begin warm rail transaction")?;
         let mut promoted = works::PendingIndex::default();
         let result: Result<()> = async {
-            let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now, &observed_at.to_rfc3339()).await?;
+            let merged_items = upsert_catalog_items_conn(&conn, &self.cache, &rail.items, &now, &observed_at.to_rfc3339(), false).await?;
             promoted = works::promote_catalog_domains(&conn, &self.cache, &merged_items).await?;
             let merged_rail = HomeRail {
                 items: merged_items,
@@ -2071,6 +2178,7 @@ impl VelvetDb {
                 .context("catalog rail contains invalid JSON")?;
             for item in &mut rail.items {
                 clear_catalog_progress(item);
+                drop_foreign_artwork(item);
             }
             rails.push(rail);
         }
@@ -2434,18 +2542,7 @@ impl VelvetDb {
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin brain key/value batch transaction")?;
-        let result = async {
-            for (key, value) in entries {
-                conn.execute(
-                    "INSERT OR IGNORE INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3)",
-                    (key.clone(), value.clone(), now.clone()),
-                )
-                .await
-                .context("failed to write brain key/value batch entry")?;
-            }
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
+        let result = insert_kv_if_absent(&conn, entries, &now).await;
         if let Err(err) = result {
             let _ = conn.execute("ROLLBACK", ()).await;
             return Err(err);
@@ -2568,7 +2665,7 @@ impl VelvetDb {
         let mut items = Vec::new();
         while let Some(row) = rows.next().await? {
             if let Some(payload) = nullable_text(row.get_value(0)?)
-                && let Ok(item) = serde_json::from_str::<MediaItem>(&payload)
+                && let Ok(item) = decode_catalog_item(&payload)
             {
                 items.push(item);
             }
@@ -2647,7 +2744,7 @@ impl VelvetDb {
         let mut items = Vec::new();
         while let Some(row) = rows.next().await? {
             if let Some(payload) = nullable_text(row.get_value(0)?)
-                && let Ok(item) = serde_json::from_str::<MediaItem>(&payload)
+                && let Ok(item) = decode_catalog_item(&payload)
             {
                 items.push(item);
             }
@@ -3481,7 +3578,7 @@ impl VelvetDb {
             let mut groups = HashMap::<String, Vec<WatchProgress>>::new();
             for row in map.values().flatten() {
                 groups
-                    .entry(canonical_history_key(&row.media_id))
+                    .entry(self.cache.title_key(&row.media_id))
                     .or_default()
                     .push(row.clone());
             }
@@ -3527,7 +3624,7 @@ impl VelvetDb {
         let mut groups: HashMap<String, (Option<WatchProgress>, bool)> = HashMap::new();
         for rows in map.values() {
             for row in rows {
-                let key = canonical_history_key(&row.media_id);
+                let key = self.cache.title_key(&row.media_id);
                 let is_anime_row =
                     row.kind == MediaKind::Anime || row.media_id.starts_with("anime:");
                 let entry = groups.entry(key).or_insert((None, false));
@@ -3879,10 +3976,12 @@ impl VelvetDb {
     /// `series:` / `anime:` aliases), record a 24h undo snapshot when rows existed,
     /// and write a per-title tombstone so stale heartbeats or imports cannot resurrect it.
     pub async fn remove_history(&self, media_id: &str) -> Result<HistoryRemoveResponse> {
+        self.know_title(media_id).await?;
         let conn = self.lock_write_conn().await?;
         viewer::writable(&conn, &viewer::current()).await?;
-        let title_key = canonical_history_key(media_id);
-        let aliases = progress_alias_ids(media_id);
+        let title_keys = self.cache.title_keys(media_id);
+        let title_key = title_keys[0].clone();
+        let aliases = self.cache.history_ids(media_id);
 
         let sql = format!(
             "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id {} AND viewer_id = ?{} ORDER BY media_id ASC, season ASC, episode ASC",
@@ -3910,7 +4009,7 @@ impl VelvetDb {
             .map(|r| r.last_played)
             .max()
             .map_or(now, |max_played| max_played.max(now));
-        let existing_tombstone = read(&self.cache.tombstones).get(&title_key).copied();
+        let existing_tombstone = self.cache.tombstone(media_id);
         let effective_cleared_through =
             existing_tombstone.map_or(cleared_through, |prev| prev.max(cleared_through));
         let removal_id = uuid::Uuid::new_v4().to_string();
@@ -3980,7 +4079,9 @@ impl VelvetDb {
             .context("failed to upsert history tombstone")?;
             // The receipt projection of this title goes with its rows; native
             // receipts (other viewers, cuts, merged ranges) are untouched.
-            bridge.note_cleared(&title_key, &aliases, effective_cleared_through);
+            for key in &title_keys {
+                bridge.note_cleared(key, &aliases, effective_cleared_through);
+            }
             bridge.flush(&conn, &self.cache).await?;
             Ok(())
         }
@@ -4070,36 +4171,53 @@ impl VelvetDb {
         }
 
         // Guard against superseded Undo tokens: if a newer removal of the same
-        // title occurred after this snapshot (either recorded on the active
+        // title occurred after this snapshot (either recorded on an active
         // tombstone or as a newer `history_removals` row), refuse to restore or
-        // replay stale progress.
+        // replay stale progress. The two removals may have gone by different
+        // ids of the title, so every key it goes by counts.
+        let title_keys = self.cache.title_keys(&title_key);
+        let keys_clause = in_clause(title_keys.len());
+        let key_params = |rest: Vec<TursoValue>| -> Vec<TursoValue> {
+            let keys = title_keys.iter().cloned().map(TursoValue::Text);
+            keys.chain(rest).collect()
+        };
+        let next_param = title_keys.len() + 1;
+        let viewer_param = || TursoValue::Text(viewer::current());
         let mut tomb_rows = conn
             .query(
-                "SELECT removal_id FROM history_tombstones WHERE title_key = ?1 AND viewer_id = ?2",
-                (title_key.clone(), viewer::current()),
+                &format!(
+                    "SELECT removal_id FROM history_tombstones WHERE title_key {keys_clause} AND viewer_id = ?{next_param}"
+                ),
+                key_params(vec![viewer_param()]),
             )
             .await
-            .context("failed to check active history tombstone")?;
-        let active_tombstone_id: Option<Option<String>> = match tomb_rows.next().await? {
-            Some(r) => Some(nullable_text(r.get_value(0)?)),
-            None => None,
-        };
+            .context("failed to check active history tombstones")?;
+        let mut tombstoned = false;
+        let mut tombstone_ids = Vec::new();
+        while let Some(row) = tomb_rows.next().await? {
+            tombstoned = true;
+            tombstone_ids.extend(nullable_text(row.get_value(0)?));
+        }
         drop(tomb_rows);
-        if let Some(Some(ref current_id)) = active_tombstone_id
-            && current_id != removal_id
-        {
+        if !tombstone_ids.is_empty() && !tombstone_ids.iter().any(|id| id == removal_id) {
             return Ok(None);
         }
         let mut newer_rows = conn
             .query(
-                "SELECT 1 FROM history_removals WHERE title_key = ?1 AND removal_id != ?2 AND (removed_at > ?3 OR (removed_at = ?3 AND rowid > ?4)) AND viewer_id = ?5 LIMIT 1",
-                (
-                    title_key.clone(),
-                    removal_id.to_string(),
-                    removed_at_str.clone(),
-                    this_rowid,
-                    viewer::current(),
+                &format!(
+                    "SELECT 1 FROM history_removals WHERE title_key {keys_clause} AND viewer_id = ?{next_param} \
+                     AND removal_id != ?{} AND (removed_at > ?{} OR (removed_at = ?{} AND rowid > ?{})) LIMIT 1",
+                    next_param + 1,
+                    next_param + 2,
+                    next_param + 2,
+                    next_param + 3,
                 ),
+                key_params(vec![
+                    viewer_param(),
+                    TursoValue::Text(removal_id.to_string()),
+                    TursoValue::Text(removed_at_str.clone()),
+                    TursoValue::Integer(this_rowid),
+                ]),
             )
             .await
             .context("failed to check for newer history removals")?;
@@ -4129,7 +4247,7 @@ impl VelvetDb {
                 p
             });
         let latest_for_title = || {
-            let aliases = progress_alias_ids(&media_id);
+            let aliases = self.cache.history_ids(&media_id);
             let map = read(&self.cache.progress);
             aliases
                 .iter()
@@ -4147,7 +4265,7 @@ impl VelvetDb {
         if restored != 0 {
             // If the title was tombstoned again after this restore, do not replay
             // stale snapshot progress.
-            if active_tombstone_id.is_some() {
+            if tombstoned {
                 return Ok(None);
             }
             let latest_progress = latest_for_title();
@@ -4169,12 +4287,16 @@ impl VelvetDb {
         let mut bridge = works::LegacyBridge::new();
         let result: Result<Vec<WatchProgress>> = async {
             conn.execute(
-                "DELETE FROM history_tombstones WHERE title_key = ?1 AND viewer_id = ?2",
-                (title_key.clone(), viewer::current()),
+                &format!(
+                    "DELETE FROM history_tombstones WHERE title_key {keys_clause} AND viewer_id = ?{next_param}"
+                ),
+                key_params(vec![viewer_param()]),
             )
             .await
-            .context("failed to delete history tombstone")?;
-            bridge.note_tombstone_lifted(&title_key);
+            .context("failed to delete history tombstones")?;
+            for key in &title_keys {
+                bridge.note_tombstone_lifted(key);
+            }
             let mut written = Vec::with_capacity(rows.len());
             for progress in &rows {
                 let timed = timers.contains(&TimerStop::from(progress));
@@ -4207,7 +4329,12 @@ impl VelvetDb {
                     &conn,
                     "failed to commit history restore transaction",
                     || {
-                        write(&self.cache.tombstones).remove(&title_key);
+                        {
+                            let mut tombstones = write(&self.cache.tombstones);
+                            for key in &title_keys {
+                                tombstones.remove(key);
+                            }
+                        }
                         let refs: Vec<&WatchProgress> = written.iter().collect();
                         self.cache.store_progress_many(&refs, &bridge);
                         bridge.publish(&self.cache);
@@ -4290,19 +4417,6 @@ pub fn canonical_history_key(media_id: &str) -> String {
         format!("show:{raw}")
     } else {
         media_id.to_string()
-    }
-}
-
-/// All `watch_progress.media_id` spellings belonging to the same title.
-pub fn progress_alias_ids(media_id: &str) -> Vec<String> {
-    if let Some(raw) = media_id
-        .strip_prefix("series:")
-        .or_else(|| media_id.strip_prefix("anime:"))
-        .or_else(|| media_id.strip_prefix("tv:"))
-    {
-        show_progress_ids(raw)
-    } else {
-        vec![media_id.to_string()]
     }
 }
 
@@ -4994,6 +5108,47 @@ fn is_local_artwork_path(path: &str) -> bool {
     path.starts_with("/api/v1/artwork/")
 }
 
+/// Artwork that is fetched from another host instead of from the Brain.
+pub fn is_external_artwork(path: &str) -> bool {
+    !path.starts_with('/') || path.starts_with("//")
+}
+
+/// Image hosts of the built-in catalogs. Their URLs carry no keys, and clients
+/// load them directly while the Brain has no copy (`prewarm_artwork = false`).
+const CATALOG_ARTWORK_ORIGINS: [&str; 7] = [
+    "https://image.tmdb.org/",
+    "https://s1.anilist.co/",
+    "https://s2.anilist.co/",
+    "https://s3.anilist.co/",
+    "https://s4.anilist.co/",
+    "https://media.trakt.tv/",
+    "https://walter.trakt.tv/",
+];
+
+/// External artwork from anywhere but the built-in catalogs. Rows written
+/// before addon artwork was proxied hold such URLs, addon keys included.
+pub fn is_foreign_artwork(path: &str) -> bool {
+    is_external_artwork(path)
+        && !CATALOG_ARTWORK_ORIGINS
+            .iter()
+            .any(|origin| path.starts_with(origin))
+}
+
+fn drop_foreign_artwork(item: &mut MediaItem) {
+    drop_artwork(item, is_foreign_artwork);
+}
+
+fn drop_artwork(item: &mut MediaItem, unwanted: fn(&str) -> bool) {
+    for field in [
+        &mut item.poster_path,
+        &mut item.landscape_path,
+        &mut item.backdrop_path,
+        &mut item.clearlogo_path,
+    ] {
+        field.take_if(|path| unwanted(path));
+    }
+}
+
 fn merge_artwork_path(existing: Option<String>, incoming: Option<String>) -> Option<String> {
     let existing = non_blank_opt(existing);
     let incoming = non_blank_opt(incoming);
@@ -5270,17 +5425,44 @@ fn clear_catalog_progress(item: &mut MediaItem) {
 fn decode_catalog_item(payload: &str) -> serde_json::Result<MediaItem> {
     let mut item = serde_json::from_str(payload)?;
     clear_catalog_progress(&mut item);
+    drop_foreign_artwork(&mut item);
     Ok(item)
+}
+
+/// What a page of a custom addon adds to a catalog upsert.
+struct AddonCatalogWrite<'a> {
+    artwork_sources: &'a [(String, String)],
+    /// Whether the addon is still configured as when the page was asked for.
+    current: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+async fn insert_kv_if_absent(
+    conn: &Connection,
+    entries: &[(String, String)],
+    now: &str,
+) -> Result<()> {
+    for (key, value) in entries {
+        conn.execute(
+            "INSERT OR IGNORE INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3)",
+            (key.clone(), value.clone(), now.to_owned()),
+        )
+        .await
+        .context("failed to write brain key/value batch entry")?;
+    }
+    Ok(())
 }
 
 /// Upsert catalog items on an already-locked connection, merging each incoming
 /// item with any stored row (one batched `SELECT ... IN (...)` per chunk) and
-/// returning the merged items in input order.
+/// returning the merged items in input order. With `brain_artwork_only` no
+/// external artwork is kept, whichever side of the merge it is from.
 async fn upsert_catalog_items_conn(
     conn: &Connection,
+    cache: &DbCache,
     items: &[MediaItem],
     now: &str,
     observed_at: &str,
+    brain_artwork_only: bool,
 ) -> Result<Vec<MediaItem>> {
     if items.is_empty() {
         return Ok(Vec::new());
@@ -5313,7 +5495,7 @@ async fn upsert_catalog_items_conn(
         while let Some(row) = rows.next().await? {
             let id: String = row.get(0)?;
             if let Some(payload) = nullable_text(row.get_value(1)?) {
-                match serde_json::from_str::<MediaItem>(&payload) {
+                match decode_catalog_item(&payload) {
                     Ok(parsed) => {
                         existing_map.insert(id, parsed);
                     }
@@ -5343,6 +5525,9 @@ async fn upsert_catalog_items_conn(
             None => item.clone(),
         };
         clear_catalog_progress(&mut merged);
+        if brain_artwork_only {
+            drop_artwork(&mut merged, is_external_artwork);
+        }
         if item.rating_source == Some(velvet_proto::RatingSource::Tmdb)
             && let Some(tmdb) = item.ids.tmdb
         {
@@ -5391,6 +5576,7 @@ async fn upsert_catalog_items_conn(
         if duplicates.contains(merged.id.as_str()) {
             existing_map.insert(merged.id.clone(), merged.clone());
         }
+        cache.imdb.learn_from(&merged);
         merged_items.push(merged);
     }
     Ok(merged_items)
@@ -5538,6 +5724,58 @@ mod tests {
 
         db.kv_set("hello", "world").await.unwrap();
         assert_eq!(db.kv_get("hello").await.unwrap().as_deref(), Some("world"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The addon is edited while its page is being written.
+    #[tokio::test]
+    async fn an_obsolete_addon_page_leaves_no_rows_and_no_artwork_mappings() {
+        let (db, path) = test_db("addon-page").await;
+        let card = |poster: Option<&str>| -> MediaItem {
+            serde_json::from_value(serde_json::json!({
+                "id": "movie:tt1", "ids": {"tmdb": null, "imdb": "tt1", "trakt": null},
+                "kind": "movie", "title": "One", "overview": "", "genres": [],
+                "poster_path": poster, "palette": AdaptivePalette::default()
+            }))
+            .unwrap()
+        };
+        let mapping = [(
+            "artwork:src:poster:a".to_owned(),
+            "https://a.test/".to_owned(),
+        )];
+        for valid_checks in 0..3 {
+            let asked = AtomicUsize::new(0);
+            let current = || asked.fetch_add(1, Ordering::SeqCst) < valid_checks;
+            let items = [card(Some("/api/v1/artwork/poster/a.webp"))];
+            let stored = db
+                .upsert_addon_catalog_items(&items, &mapping, Utc::now(), &current)
+                .await
+                .unwrap();
+            let kept = valid_checks == 2;
+            assert_eq!(stored.is_some(), kept, "{valid_checks}");
+            let row = db.get_catalog_item("movie:tt1").await.unwrap();
+            assert_eq!(row.is_some(), kept, "{valid_checks}");
+            let source = db.kv_get(&mapping[0].0).await.unwrap();
+            assert_eq!(source.is_some(), kept, "{valid_checks}");
+        }
+
+        // No side of the merge brings in artwork of another host.
+        let mut raw = card(Some("https://a.test/KEY/poster.jpg"));
+        raw.id = "movie:tt2".into();
+        for incoming_poster in [raw.poster_path.clone(), None] {
+            db.upsert_catalog_item(&raw).await.unwrap();
+            let incoming = MediaItem {
+                poster_path: incoming_poster,
+                ..raw.clone()
+            };
+            let stored = db
+                .upsert_addon_catalog_items(&[incoming], &[], Utc::now(), &|| true)
+                .await
+                .unwrap();
+            assert_eq!(stored.unwrap()[0].poster_path, None);
+            let row = db.get_catalog_item("movie:tt2").await.unwrap().unwrap();
+            assert_eq!(row.poster_path, None);
+        }
         let _ = std::fs::remove_file(path);
     }
 

@@ -1281,7 +1281,7 @@ async fn list_addons(State(state): State<Arc<BrainState>>) -> Json<SetupAddonsRe
     Json(SetupAddonsResponse {
         builtin_scrapers: state.plugins.builtin_scrapers_enabled(),
         max_addons: MAX_ADDONS,
-        addons: state.plugins.custom_addons(),
+        addons: state.plugins.custom_addons_with_catalogs().await,
     })
 }
 
@@ -1372,18 +1372,22 @@ fn public_addon_url(raw: &str) -> Result<AddonUrl, ApiError> {
     normalize_addon_url(raw, NetworkScope::Public).map_err(invalid_addon)
 }
 
-async fn update_addon(
+pub(super) async fn update_addon(
     State(state): State<Arc<BrainState>>,
     payload: Result<Json<SetupAddonUpdateRequest>, JsonRejection>,
 ) -> Result<Json<SetupAddonUpdateResponse>, ApiError> {
     let request = payload_body(payload)?;
     let persist = request.persist;
     if request.clear {
-        if request.url.is_some() || request.name.is_some() || request.timeout_ms.is_some() {
+        if request.url.is_some()
+            || request.name.is_some()
+            || request.timeout_ms.is_some()
+            || request.catalogs.is_some()
+        {
             return Err(invalid_addon("send only the id with clear=true"));
         }
         let id = checked_addon_id(request.id.as_deref().unwrap_or_default())?;
-        return run_addon_change(state, id, AddonChange::Remove, persist, None, None).await;
+        return run_addon_change(state, id, AddonChange::Remove, persist, None, None, None).await;
     }
     let url = request.url.as_deref().map(public_addon_url).transpose()?;
     if let Some(ms) = request.timeout_ms
@@ -1393,6 +1397,11 @@ async fn update_addon(
             "timeout_ms must be between {MIN_ADDON_TIMEOUT_MS} and {MAX_ADDON_TIMEOUT_MS}"
         )));
     }
+    let catalogs = request
+        .catalogs
+        .map(velvet_plugins::clean_catalog_selection)
+        .transpose()
+        .map_err(invalid_addon)?;
     let name = request.name.as_deref().and_then(sanitize_label);
     // An explicit id updates (or creates) that addon. Without one, the id is
     // derived from a name and the request only ever creates a new addon, so
@@ -1427,6 +1436,7 @@ async fn update_addon(
     let mut manifest_name = None;
     let mut warning = None;
     let mut playback_links = false;
+    let mut probed = None;
     let validated = if request.validate {
         if !state.allow_addon_probe() {
             return Err(rate_limited());
@@ -1443,8 +1453,10 @@ async fn update_addon(
                     .probe_addon_url(url, NetworkScope::Public)
                     .await
                     .map_err(|err| addon_validation_error(err.for_remote()))?;
-                manifest_name = probe.name;
-                if probe.has_streams
+                manifest_name = probe.name.clone();
+                let has_streams = probe.has_streams;
+                probed = Some((url.clone(), probe));
+                if has_streams
                     && let Ok(sample) = state
                         .plugins
                         .sample_addon_url(url, NetworkScope::Public, timeout)
@@ -1491,8 +1503,9 @@ async fn update_addon(
         name,
         timeout_ms: request.timeout_ms,
         create_only,
+        catalogs,
     };
-    run_addon_change(state, id, change, persist, validated, warning).await
+    run_addon_change(state, id, change, persist, validated, warning, probed).await
 }
 
 fn reserved_or_plugin_id(state: &BrainState, id: &str) -> bool {
@@ -1514,6 +1527,7 @@ async fn run_addon_change(
     persist: bool,
     validated: Option<bool>,
     warning: Option<String>,
+    probed: Option<(AddonUrl, velvet_plugins::ManifestProbe)>,
 ) -> Result<Json<SetupAddonUpdateResponse>, ApiError> {
     let removed = matches!(change, AddonChange::Remove);
     // Finish the write even if the HTTP client disconnects mid-request.
@@ -1526,17 +1540,16 @@ async fn run_addon_change(
         .await
         .map_err(|_| internal("could not update addons"))?
         .map_err(addon_change_error)?;
+        if let Some((url, probe)) = &probed {
+            state.plugins.seed_addon_manifest(&id, url, probe);
+        }
         if persist && !removed {
             state.persist_setup_completed_if_ready().await;
         }
         let addon = if removed {
             None
         } else {
-            state
-                .plugins
-                .custom_addons()
-                .into_iter()
-                .find(|a| a.id == id)
+            addon_with_catalogs(&state, &id).await
         };
         Ok(Json(SetupAddonUpdateResponse {
             id,
@@ -1549,6 +1562,14 @@ async fn run_addon_change(
     })
     .await
     .map_err(|_| internal("could not update addons"))?
+}
+
+pub(super) async fn addon_with_catalogs(
+    state: &BrainState,
+    id: &str,
+) -> Option<velvet_proto::AddonInfo> {
+    let addons = state.plugins.custom_addons_with_catalogs().await;
+    addons.into_iter().find(|a| a.id == id)
 }
 
 pub(super) async fn validate_addon(
@@ -1637,7 +1658,14 @@ pub(super) async fn validate_addon(
             }
         },
     };
+    // A check of a configured addon cached its manifest just now. Without
+    // one that works there is nothing to say about its shelves.
+    let catalogs = match id.as_deref().filter(|_| status == ProviderStatus::Ok) {
+        Some(id) => state.plugins.addon_catalog_choices(id).await,
+        None => None,
+    };
     Ok(Json(SetupAddonValidateResponse {
+        catalogs,
         id,
         valid: status == ProviderStatus::Ok,
         status,

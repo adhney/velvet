@@ -441,6 +441,10 @@ pub struct DiscoveryCatalog {
     pub categories: Vec<DiscoveryCategory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<LibraryDiscoverySummary>,
+    /// A custom addon's manifest is still being fetched, so its catalog
+    /// shelves may be missing. Ask again in a few seconds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub addon_catalogs_warming: bool,
 }
 
 /// Season metadata summary inside a series detail view.
@@ -1385,6 +1389,22 @@ pub struct AddonInfo {
     /// Live diagnostics only. Newest first, with no title or device data.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_plays: Vec<AddonPlayResult>,
+    /// Catalog shelves the addon's manifest advertises, with whether each is
+    /// shown under Lists. Empty when the manifest is not cached yet or has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalogs: Vec<AddonCatalogChoice>,
+}
+
+/// One catalog shelf of a configured addon, as shown on its setup card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonCatalogChoice {
+    /// `<type>:<catalog_id>`, the key stored in the addon's `catalogs` list.
+    pub key: String,
+    pub name: String,
+    /// Velvet discovery section: `movies`, `tv`, or `anime`.
+    pub section: String,
+    /// Shown under Lists.
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1406,6 +1426,10 @@ pub struct SetupAddonUpdateRequest {
     pub url: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Catalog shelves to show under Lists, each `<type>:<catalog_id>`.
+    /// Replaces the addon's stored selection; an empty list shows none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogs: Option<Vec<String>>,
     #[serde(default)]
     pub clear: bool,
     #[serde(default = "default_true")]
@@ -1468,6 +1492,11 @@ pub struct SetupAddonValidateResponse {
     pub sample_no_size: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_unreachable: Option<usize>,
+    /// Catalog shelves of a configured addon (`id`) that passed the check, as
+    /// in [`AddonInfo`]. Empty when its manifest lists none; absent when the
+    /// check says nothing about them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogs: Option<Vec<AddonCatalogChoice>>,
     /// Non-fatal advice, e.g. none of the sampled streams are playable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -1506,6 +1535,8 @@ pub struct AioManagerPreviewItem {
     pub origin: Option<String>,
     pub has_streams: bool,
     pub has_subtitles: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_catalogs: bool,
     pub enabled: bool,
     pub importable: bool,
     pub default_selected: bool,

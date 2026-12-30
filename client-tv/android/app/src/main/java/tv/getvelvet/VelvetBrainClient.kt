@@ -1198,8 +1198,15 @@ class VelvetBrainClient(
         tmdbId: Long,
         prefetch: Boolean = false,
         onResult: (Result<ParsedPayload>) -> Unit,
+    ): Call? = fetchSeries(tmdbId.toString(), prefetch, onResult)
+
+    /** [showId] is a TMDb id, or the `tt…` of a show no TMDb id is known for. */
+    fun fetchSeries(
+        showId: String,
+        prefetch: Boolean = false,
+        onResult: (Result<ParsedPayload>) -> Unit,
     ): Call? {
-        val url = apiUrl("series", tmdbId.toString())
+        val url = apiUrl("series", showId)
         if (url == null) {
             onResult(Result.failure(IOException("Bad brain URL")))
             return null
@@ -1217,8 +1224,11 @@ class VelvetBrainClient(
     }
 
     /** `SeasonEpisodesResponse`. */
-    fun fetchSeason(tmdbId: Long, season: Int, onResult: (Result<ParsedPayload>) -> Unit) {
-        val url = apiUrl("series", tmdbId.toString(), "season", season.toString())
+    fun fetchSeason(tmdbId: Long, season: Int, onResult: (Result<ParsedPayload>) -> Unit) =
+        fetchSeason(tmdbId.toString(), season, onResult)
+
+    fun fetchSeason(showId: String, season: Int, onResult: (Result<ParsedPayload>) -> Unit) {
+        val url = apiUrl("series", showId, "season", season.toString())
             ?: return onResult(Result.failure(IOException("Bad brain URL")))
         execute(
             slow,

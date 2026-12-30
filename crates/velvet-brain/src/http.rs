@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod addon_catalog_tests;
 pub(crate) mod admin;
 mod drain;
 #[cfg(test)]
@@ -1202,7 +1204,9 @@ async fn feed_page(
     AxumPath(feed): AxumPath<String>,
     Query(params): Query<FeedPageParams>,
 ) -> Result<Response, ApiError> {
-    if crate::wrestling::is_wrestling_feed(&feed) {
+    // An addon's own catalog may well be called `best_wrestling`.
+    let addon_feed = velvet_plugins::is_addon_catalog_feed(&feed);
+    if !addon_feed && crate::wrestling::is_wrestling_feed(&feed) {
         // Hidden (404) while the section is off; never a provider call.
         return Ok(crate::wrestling::serve_feed(&state, &feed, params.page.unwrap_or(1)).await);
     }
@@ -1228,7 +1232,14 @@ async fn feed_page(
     }
     let mut page = crate::series::fetch_feed_page(&state, &feed, params.page.unwrap_or(1))
         .await
-        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+        .map_err(|err| {
+            let status = if err.is::<crate::series::UnknownAddonCatalog>() {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            api_error(status, err)
+        })?;
     state
         .filter_cards(&state.content_profile().await?, vec![&mut page.items])
         .await?;
@@ -1238,7 +1249,7 @@ async fn feed_page(
         let device = requesting_device(access.as_deref(), params.device.as_deref());
         state.prints.apply(device.as_deref(), &mut page.items);
     }
-    if feed.starts_with("saved_") {
+    if feed.starts_with("saved_") || addon_feed {
         return Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response());
     }
     Ok(Json(page).into_response())
@@ -1417,6 +1428,7 @@ async fn media_connections(
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid media id"));
     }
     state.check_media(&id).await?;
+    let id = crate::imdb::known_media_id(&state, &id).await.unwrap_or(id);
     Ok(Json(
         crate::connections::media_connections(&state, &id).await,
     ))
@@ -1424,11 +1436,21 @@ async fn media_connections(
 
 async fn anime_discovery(State(state): State<Arc<BrainState>>) -> Result<Response, ApiError> {
     let mut catalog = crate::anime::anime_discovery_catalog(&state).await;
-    if !catalog.categories.is_empty()
-        && (state.has_local_libraries() || state.adapters.has_enabled_adapters())
-    {
+    let has_library = state.has_local_libraries() || state.adapters.has_enabled_adapters();
+    // Clients replace every anime category of `/api/v1/discovery` with these,
+    // so whatever else lives in that section has to be repeated here. An empty
+    // catalog tells them to keep the legacy ones.
+    if !catalog.categories.is_empty() && (has_library || state.plugins.active_addon_count() > 0) {
         let profile = state.content_profile().await?;
-        if let Some(summary) = crate::library::discovery_summary(&state, &profile).await
+        let addons = crate::series::viewer_addon_shelves(&state, &profile).await;
+        catalog.categories.extend(
+            addons
+                .categories
+                .into_iter()
+                .filter(|c| c.section == "anime"),
+        );
+        if has_library
+            && let Some(summary) = crate::library::discovery_summary(&state, &profile).await
             && let Some(cat) = crate::library::legacy_list_categories(&state, &profile, &summary)
                 .into_iter()
                 .find(|c| c.section == "anime")
@@ -1683,10 +1705,38 @@ async fn work_prefs_post(
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))
 }
 
+/// The show named by a `/series/{tmdb_id}` path, once the viewer may see it: a
+/// TMDb id, or the IMDb id of a card that has no other.
+async fn requested_show(
+    state: &BrainState,
+    raw: &str,
+) -> Result<(crate::series::ShowId, crate::series::ShowId), ApiError> {
+    let asked = crate::series::ShowId::parse(raw)
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "invalid series id"))?;
+    state.check_media(&asked.media_id()).await?;
+    let show = asked.resolved(state).await;
+    if show != asked {
+        state.check_media(&show.media_id()).await?;
+    }
+    Ok((asked, show))
+}
+
+fn series_error(err: anyhow::Error) -> ApiError {
+    if err.is::<crate::series::NoEpisodeList>() {
+        return coded_error(
+            StatusCode::NOT_FOUND,
+            "NO_EPISODE_LIST",
+            err.to_string(),
+            Some("Add a TMDb key in Setup, then try again."),
+        );
+    }
+    api_error(StatusCode::BAD_GATEWAY, err)
+}
+
 async fn series_detail(
     State(state): State<Arc<BrainState>>,
     headers: HeaderMap,
-    AxumPath(tmdb_id): AxumPath<u64>,
+    AxumPath(id): AxumPath<String>,
 ) -> Result<Response, ApiError> {
     let prefetch = is_prefetch_request(&headers);
     let _permit = if prefetch {
@@ -1697,8 +1747,8 @@ async fn series_detail(
     } else {
         None
     };
-    state.check_media(&format!("series:{tmdb_id}")).await?;
-    match crate::series::fetch_series_detail(&state, tmdb_id).await {
+    let (asked, show) = requested_show(&state, &id).await?;
+    match crate::series::fetch_show_detail(&state, &asked, &show).await {
         Ok(body) => {
             state.check_catalog_card(&body.item).await?;
             Ok(Json(body).into_response())
@@ -1707,19 +1757,19 @@ async fn series_detail(
             state.prefetch.record_prefetch_failure();
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        Err(err) => Err(api_error(StatusCode::BAD_GATEWAY, err)),
+        Err(err) => Err(series_error(err)),
     }
 }
 
 async fn season_episodes(
     State(state): State<Arc<BrainState>>,
-    AxumPath((tmdb_id, season)): AxumPath<(u64, u16)>,
+    AxumPath((id, season)): AxumPath<(String, u16)>,
 ) -> Result<Json<velvet_proto::SeasonEpisodesResponse>, ApiError> {
-    state.check_media(&format!("series:{tmdb_id}")).await?;
-    crate::series::fetch_season_episodes(&state, tmdb_id, season)
+    let (_, show) = requested_show(&state, &id).await?;
+    crate::series::fetch_show_season(&state, &show, season)
         .await
         .map(Json)
-        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
+        .map_err(series_error)
 }
 
 type EpisodePath = Result<AxumPath<(u64, u16, u16)>, axum::extract::rejection::PathRejection>;
@@ -1980,6 +2030,21 @@ async fn media_detail(
         }
         return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
     }
+    // An IMDb-only card opens under its TMDb id, unless TMDb has no details
+    // for it right now: then what the addon said about it has to do.
+    let asked_imdb = crate::imdb::parse_media_id(&id).map(|(_, imdb)| imdb.to_owned());
+    let mut id = id;
+    if let Some(resolved) = crate::imdb::resolve_media_id(&state, &id).await {
+        state.check_media(&resolved).await?;
+        if let Some((prefix, _)) = resolved.split_once(':')
+            && let Some(kind) = MediaKind::parse(prefix)
+            && Box::pin(state.hydrate_media_item(&resolved, kind, None))
+                .await
+                .is_some()
+        {
+            id = resolved;
+        }
+    }
     let kind = id
         .split_once(':')
         .and_then(|(prefix, _)| MediaKind::parse(prefix));
@@ -2046,6 +2111,9 @@ async fn media_detail(
             },
         }
     };
+    if asked_imdb.is_some() {
+        item.ids.imdb = asked_imdb;
+    }
     crate::anime_enrich::refresh_crosswalk_ratings(
         &state,
         std::slice::from_mut(&mut item),
@@ -4933,7 +5001,7 @@ async fn playback_outcome(
         .map(str::trim)
         .filter(|id| !id.is_empty());
     let unit = request.media_id.as_deref().map(|media| {
-        velvet_db::PlayheadKey::for_media(
+        state.db.playhead_key(
             velvet_db::HOUSEHOLD_VIEWER,
             media,
             request.season,
@@ -5198,6 +5266,9 @@ async fn progress_batch(
                 StatusCode::BAD_REQUEST,
                 format!("progress item at index {idx} has empty media_id"),
             ));
+        }
+        if let Some(id) = crate::imdb::known_media_id(&state, &item.media_id).await {
+            item.media_id = id;
         }
         item.percent = item.percent.clamp(0.0, 100.0);
         if item.percent >= 95.0 {

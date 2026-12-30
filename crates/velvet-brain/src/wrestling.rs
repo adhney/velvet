@@ -1031,6 +1031,7 @@ pub fn discovery_catalog() -> DiscoveryCatalog {
     DiscoveryCatalog {
         categories,
         library: None,
+        addon_catalogs_warming: false,
     }
 }
 
