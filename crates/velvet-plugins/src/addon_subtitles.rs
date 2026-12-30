@@ -871,6 +871,7 @@ mod tests {
             allow_p2p_engine: false,
             catalogs: None,
             incarnation: 1,
+            catalog_epoch: 1,
         }
     }
 

@@ -173,11 +173,20 @@ pub fn detect_plugin_overlap(
     None
 }
 
-/// Catalog-only addons stay importable but are never picked by default, so
+/// Nothing but discovery shelves. These stay importable but unchecked, so
 /// users opt into regional or custom catalogs instead of importing duplicate
-/// shelves.
+/// shelves by default.
 pub fn catalog_only(item: &AioManagerPreviewItem) -> bool {
     item.has_catalogs && !item.has_streams && !item.has_subtitles
+}
+
+/// Whether an import without an explicit pick takes `item` while slots are
+/// free. The setup page's `default_selected` and the CLI both follow this.
+pub fn auto_selectable(item: &AioManagerPreviewItem, include_disabled: bool) -> bool {
+    item.importable
+        && (item.enabled || include_disabled)
+        && item.similar_existing_id.is_none()
+        && !catalog_only(item)
 }
 
 /// Plan a display-safe preview of a Hydra collection against existing Velvet
@@ -317,13 +326,7 @@ pub fn plan_aiomanager_preview(
             if selected >= remaining_slots {
                 break;
             }
-            if cand.item.importable
-                && cand.item.enabled
-                && cand.item.similar_existing_id.is_none()
-                && cand.item.has_streams == want_streams
-                && !catalog_only(&cand.item)
-                && !cand.item.default_selected
-            {
+            if auto_selectable(&cand.item, false) && cand.item.has_streams == want_streams {
                 cand.item.default_selected = true;
                 selected += 1;
             }
@@ -695,7 +698,7 @@ mod tests {
         let plan =
             plan_aiomanager_preview(&collection, &existing, &plugins, true, NetworkScope::Public);
         assert_eq!(plan.remaining_slots, MAX_ADDONS - 1);
-        // Catalog-only Cinemeta is importable, but left for the user to pick.
+        // Catalog-only Cinemeta is now importable.
         assert!(plan.candidates[0].item.importable);
         assert!(plan.candidates[0].item.has_catalogs);
         assert!(

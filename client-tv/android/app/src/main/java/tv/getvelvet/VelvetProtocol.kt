@@ -175,12 +175,22 @@ sealed interface EngineCommand {
     data class LoadFeed(val feed: String, val page: Int, val append: Boolean) : EngineCommand
     data class LoadSeries(val tmdbId: Long, val mediaId: String?) : EngineCommand
     data class LoadSeason(val tmdbId: Long, val season: Int) : EngineCommand
+
+    /** The same for a show an addon lists by IMDb id only; the Brain finds out which show it is. */
+    data class LoadImdbSeries(val imdbId: String, val mediaId: String) : EngineCommand
+    data class LoadImdbSeason(val imdbId: String, val season: Int) : EngineCommand
     /**
      * Work-native detail (AniList Franchise Spine). [fallbackTmdbId] is set for legacy
      * `anime:<tmdb>` cards: the shell loads the legacy TMDb series view only when the Brain
      * answers 404 (no AniList match, or the `anilist` plugin is disabled).
      */
-    data class LoadWork(val mediaId: String, val workId: Long?, val fallbackTmdbId: Long? = null) : EngineCommand
+    data class LoadWork(
+        val mediaId: String,
+        val workId: Long?,
+        val fallbackTmdbId: Long? = null,
+        /** Like [fallbackTmdbId], for `anime:tt…` cards. */
+        val fallbackImdbId: String? = null,
+    ) : EngineCommand
     data class LoadWorkSeason(val mediaId: String, val season: Int) : EngineCommand
     data object PlaybackToggle : EngineCommand
     data object PlaybackPlay : EngineCommand
@@ -529,19 +539,33 @@ sealed interface EngineCommand {
                 "load_feed" -> o.str("feed")?.let {
                     LoadFeed(it, (o.intOrNull("page") ?: 1).coerceAtLeast(1), o.optBoolean("append", false))
                 }
-                "load_series" -> o.longOrNull("tmdb_id")?.takeIf { it > 0 }?.let {
-                    LoadSeries(it, o.str("media_id"))
+                "load_series" -> {
+                    val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
+                    val imdbId = o.str("imdb_id")?.takeIf(MediaIds::isImdbId)
+                    val mediaId = o.str("media_id")
+                    when {
+                        tmdbId != null -> LoadSeries(tmdbId, mediaId)
+                        imdbId != null && mediaId != null -> LoadImdbSeries(imdbId, mediaId)
+                        else -> null
+                    }
                 }
                 "load_season" -> {
                     val tmdbId = o.longOrNull("tmdb_id")?.takeIf { it > 0 }
-                    // Season 0 is the specials.
-                    if (tmdbId == null || season == null || season < 0) null else LoadSeason(tmdbId, season)
+                    val imdbId = o.str("imdb_id")?.takeIf(MediaIds::isImdbId)
+                    when {
+                        // Season 0 is the specials.
+                        season == null || season < 0 -> null
+                        tmdbId != null -> LoadSeason(tmdbId, season)
+                        imdbId != null -> LoadImdbSeason(imdbId, season)
+                        else -> null
+                    }
                 }
                 "load_work" -> o.str("media_id")?.let {
                     LoadWork(
                         it,
                         o.longOrNull("work_id")?.takeIf { w -> w > 0L },
                         o.longOrNull("tmdb_id")?.takeIf { t -> t > 0L },
+                        o.str("imdb_id")?.takeIf(MediaIds::isImdbId),
                     )
                 }
                 "load_work_season" -> {
@@ -1242,6 +1266,13 @@ object EpisodeRatings {
 
 object MediaIds {
     private val SERIES_PREFIXES = listOf("series:", "anime:", "tv:")
+    private val IMDB_ID = Regex("tt[0-9]{1,12}")
+
+    fun isImdbId(id: String): Boolean = IMDB_ID.matches(id)
+
+    /** The `tt…` of a show known only by its IMDb id (`series:tt0944947`). */
+    fun imdbShow(mediaId: String): String? =
+        SERIES_PREFIXES.firstOrNull(mediaId::startsWith)?.let(mediaId::removePrefix)?.takeIf(::isImdbId)
 
     /** Work-graph ids (`al:<anilist>` / `work:<velvet work>`) open the AniList Franchise Spine. */
     fun isNativeWork(mediaId: String): Boolean {

@@ -171,7 +171,11 @@
     lastClickMs: 0,
     scrubRepeatCount: 0,
     toastTimer: 0,
+    // TMDb id, or the `tt…` of a show only its IMDb id is known of.
     activeSeriesTmdb: 0,
+    discoveryRetry: 0,
+    discoveryGen: 0,
+    discoveryWarming: false,
     activeWorkId: 0,
     workSpines: Object.create(null),
     seriesGen: 0,
@@ -396,7 +400,13 @@
   function samePlaybackUnit(ev, player) {
     if (!player || !player.active) return false;
     function key(id) { return String(id || "").replace(/^(tv|anime):/, "series:"); }
-    return (!ev.media_id || key(ev.media_id) === key(player.mediaId)) &&
+    function byImdb(id) { return /^\w+:tt\d+$/.test(String(id || "")); }
+    // A title goes by its IMDb id until its TMDb id is known. When the Brain
+    // names this very play, one of each is the same title.
+    var linked = !!player.playbackId &&
+      (ev.prev_playback_id === player.playbackId || ev.playback_id === player.playbackId) &&
+      byImdb(ev.media_id) !== byImdb(player.mediaId);
+    return (!ev.media_id || linked || key(ev.media_id) === key(player.mediaId)) &&
       (ev.season == null || ev.season === player.season) &&
       (ev.episode == null || ev.episode === player.episode);
   }
@@ -432,6 +442,9 @@
     if (!tmdbId && mediaId) {
       var m = /^(?:series|tv|anime):(\d+)$/.exec(mediaId);
       if (m) tmdbId = parseInt(m[1], 10);
+      // A show known only by its IMDb id is asked for by that.
+      var imdb = /^(?:series|tv|anime):(tt\d+)$/.exec(mediaId);
+      if (imdb) return { kind: "tmdb", tmdbId: imdb[1], season: sn, mediaId: mediaId };
     }
     if (tmdbId > 0) {
       return { kind: "tmdb", tmdbId: tmdbId, season: sn, mediaId: mediaId };
@@ -664,6 +677,13 @@
     if (!contentBlocked(err)) return false;
     showToast(blockedText(err));
     return true;
+  }
+
+  // The Brain has the show but no source that lists its episodes.
+  function notifyNoEpisodes(err) {
+    if (err && err.code === "NO_EPISODE_LIST") {
+      showToast("No episode list for this show. A TMDb key in Setup can add it.");
+    }
   }
 
   function serviceName(id) {
@@ -1092,14 +1112,14 @@
 
   function loadPlaybackQueueForEpisode(mediaId, season, episode, playbackId, partId) {
     state.playbackQueueCtx = null;
-    var m = /^(?:series|tv|anime):(\d+)$/.exec(mediaId);
+    var m = /^(?:series|tv|anime):(\d+|tt\d+)$/.exec(mediaId);
     var nativeWork = /^(?:al|work):\d+$/.test(mediaId);
     if ((!m && !nativeWork) || season == null || episode == null) return;
     var brain = state.brain;
     var gen = state.playGen;
     var request = ++state.playbackSeasonGen;
     var isAnime = nativeWork || mediaId.indexOf("anime:") === 0;
-    var detail = nativeWork ? brain.getWorkRaw({ mediaId: mediaId }) : brain.getSeriesRaw(Number(m[1]));
+    var detail = nativeWork ? brain.getWorkRaw({ mediaId: mediaId }) : brain.getSeriesRaw(m[1]);
     detail.then(function (raw) {
       if (gen !== state.playGen || request !== state.playbackSeasonGen) return;
       var ser = JSON.parse(raw);
@@ -1509,6 +1529,8 @@
     stopDetailTrailer();
     cancelSearch();
     cancelPendingOkHold();
+    cancelDiscoveryRetry();
+    state.discoveryWarming = false;
     if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = 0; }
     if (state.searchTimer) { clearTimeout(state.searchTimer); state.searchTimer = 0; }
     var input = $("search-input");
@@ -1605,9 +1627,7 @@
 
       case "load_discovery":
         if (!brain.connected) return;
-        brain.getMergedDiscoveryRaw(state.wrestlingEnabled)
-          .then(brain.forViewer(function (raw) { core.feed(FK.discovery, raw, 0); requestFrame(); }))
-          .catch(function () {});
+        loadDiscovery().catch(function () {});
         break;
 
       case "fetch_service_status": fetchServiceStatus(); return;
@@ -1617,7 +1637,7 @@
         if (!brain.connected) return;
         brain.clearResponseCache();
         Promise.all([
-          brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (r) { core.feed(FK.discovery, r, 0); })).catch(function () {}),
+          loadDiscovery().catch(function () {}),
           loadHome()
         ]).then(brain.forViewer(function () {
           showToast("Library refreshed");
@@ -1628,9 +1648,10 @@
         break;
 
       case "load_series":
-        if (!brain.connected || !cmd.tmdb_id) return;
+        var showId = cmd.tmdb_id || cmd.imdb_id;
+        if (!brain.connected || !showId) return;
         syncRadar();
-        state.activeSeriesTmdb = cmd.tmdb_id;
+        state.activeSeriesTmdb = showId;
         state.activeWorkId = 0;
         state.seriesGen += 1;
         (function (gen, tid) {
@@ -1642,16 +1663,16 @@
             })
             .catch(function (err) {
               if (gen !== state.seriesGen) return;
-              notifyBlocked(err);
+              if (!notifyBlocked(err)) notifyNoEpisodes(err);
               core.feedFailed(FK.series);
               requestFrame();
             });
-        })(state.seriesGen, cmd.tmdb_id);
+        })(state.seriesGen, showId);
         break;
 
       case "load_season":
         if (!brain.connected) return;
-        var tid = cmd.tmdb_id || state.activeSeriesTmdb;
+        var tid = cmd.tmdb_id || cmd.imdb_id || state.activeSeriesTmdb;
         if (!tid) return;
         state.seriesGen += 1;
         (function (gen, id, sn) {
@@ -1676,7 +1697,7 @@
         state.activeWorkId = cmd.work_id || 0;
         state.activeSeriesTmdb = 0;
         state.seriesGen += 1;
-        (function (gen, wid, mid, fallbackTmdb) {
+        (function (gen, wid, mid, fallbackShow) {
           brain.getWorkRaw({ workId: wid, mediaId: mid })
             .then(function (raw) {
               if (gen !== state.seriesGen) return;
@@ -1686,16 +1707,17 @@
             })
             .catch(function (err) {
               if (gen !== state.seriesGen) return;
-              if (fallbackTmdb > 0 && err && err.status === 404) {
-                state.activeSeriesTmdb = fallbackTmdb;
-                brain.getSeriesRaw(fallbackTmdb)
+              if (fallbackShow && err && err.status === 404) {
+                state.activeSeriesTmdb = fallbackShow;
+                brain.getSeriesRaw(fallbackShow)
                   .then(function (raw) {
                     if (gen !== state.seriesGen) return;
                     core.feed(FK.series, raw, 0);
                     requestFrame();
                   })
-                  .catch(function () {
+                  .catch(function (err) {
                     if (gen !== state.seriesGen) return;
+                    notifyNoEpisodes(err);
                     core.feedFailed(FK.series);
                     requestFrame();
                   });
@@ -1705,7 +1727,7 @@
               core.feedFailed(FK.series);
               requestFrame();
             });
-        })(state.seriesGen, cmd.work_id || 0, cmd.media_id || "", cmd.tmdb_id || 0);
+        })(state.seriesGen, cmd.work_id || 0, cmd.media_id || "", cmd.tmdb_id || cmd.imdb_id);
         break;
 
       case "load_work_season":
@@ -1969,7 +1991,7 @@
           brain.setWrestlingEnabled(state.wrestlingEnabled)
             .then(brain.forViewer(function () {
               return Promise.all([
-                brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (r) { core.feed(FK.discovery, r, 0); })).catch(function () {}),
+                loadDiscovery().catch(function () {}),
                 loadHome().catch(function () {})
               ]);
             }))
@@ -5809,6 +5831,7 @@
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) {
         cancelPendingOkHold();
+        cancelDiscoveryRetry();
         if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = 0; }
         if (state.lowRateTimer) { clearTimeout(state.lowRateTimer); state.lowRateTimer = 0; }
         if (state.player && state.player.active) {
@@ -5828,6 +5851,7 @@
         if (state.brain && state.brain.connected && !state.brain.wsConnected) {
           state.brain.connectWs();
         }
+        if (state.discoveryWarming && state.brain.connected) loadDiscovery().catch(function () {});
         requestFrame();
       }
     });
@@ -5852,6 +5876,7 @@
     });
 
     window.addEventListener("beforeunload", function () {
+      cancelDiscoveryRetry();
       Platform.keepScreenOn(false);
       if (state.player && state.player.active) state.player.stop(false, false, true);
     });
@@ -5954,6 +5979,48 @@
     requestFrame();
   }
 
+  function cancelDiscoveryRetry() {
+    if (state.discoveryRetry) clearTimeout(state.discoveryRetry);
+    state.discoveryRetry = 0;
+    state.discoveryGen += 1;
+  }
+
+  // On a cold start the Brain answers without the shelves of addons it has not
+  // read yet, and says so. Ask again a few times. A new load, another viewer,
+  // a lost connection and a hidden app all end the retries.
+  var DISCOVERY_RETRIES = 3;
+  var DISCOVERY_RETRY_MS = 2500;
+
+  function loadDiscovery(retry) {
+    var brain = state.brain;
+    var left = retry ? retry.left : DISCOVERY_RETRIES;
+    if (!retry) cancelDiscoveryRetry();
+    var gen = state.discoveryGen;
+    function again(shown) {
+      if (left <= 0 || document.hidden) return;
+      state.discoveryRetry = setTimeout(function () {
+        state.discoveryRetry = 0;
+        if (brain.connected) loadDiscovery({ left: left - 1, shown: shown }).catch(function () {});
+      }, DISCOVERY_RETRY_MS);
+    }
+    return brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (raw) {
+      if (gen !== state.discoveryGen) return;
+      var catalog = JSON.parse(raw);
+      var shown = JSON.stringify(catalog.categories);
+      state.discoveryWarming = catalog.addon_catalogs_warming === true;
+      // A retry that learned nothing new leaves the screen alone.
+      if (!retry || retry.shown !== shown) {
+        state.core.feed(ABI.FeedKind.discovery, raw, 0);
+        requestFrame();
+      }
+      if (state.discoveryWarming) again(shown);
+    }), brain.forViewer(function (err) {
+      // This load may have replaced a retry that was still due.
+      if (gen === state.discoveryGen) again(retry && retry.shown);
+      throw err;
+    }));
+  }
+
   function loadViewer() {
     var brain = state.brain;
     var FK = ABI.FeedKind;
@@ -5980,10 +6047,7 @@
         state.core.feed(FK.settings, JSON.stringify({ wrestling_enabled: ws.enabled }), 0);
         requestFrame();
       }
-      return brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (raw) {
-        state.core.feed(FK.discovery, raw, 0);
-        requestFrame();
-      }));
+      return loadDiscovery();
     })).catch(function () {});
     return loadHome().catch(brain.forViewer(function () {
       if (!cached) state.core.feedFailed(FK.home);
@@ -6176,10 +6240,7 @@
           }
           syncRadar();
         }
-        brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (raw) {
-          state.core.feed(ABI.FeedKind.discovery, raw, 0);
-          requestFrame();
-        })).catch(function () {});
+        loadDiscovery().catch(function () {});
         loading = loadHome().catch(function () {});
       } else if (state.policyChanged && persistentViewer(brain.viewer.id)) {
         brain.getPlaybackPrefs().then(brain.forViewer(applyPlaybackPrefs)).catch(function () {});
@@ -6242,6 +6303,7 @@
     state.audienceKey = null;
     state.pendingPlay = state.pendingAudience = state.selectingViewer = null;
     if (state.profileRetry) clearTimeout(state.profileRetry);
+    cancelDiscoveryRetry();
     state.profileRetry = state.profileFailures = state.profileConflictMs = 0;
     state.policyChanged = false;
     state.policyRev = null;
@@ -6411,7 +6473,7 @@
       state.wrestlingEnabled = ev.enabled;
       state.core.feed(FK.settings, JSON.stringify({ wrestling_enabled: ev.enabled }), 0);
       if (state.brain.connected) {
-        brain.getMergedDiscoveryRaw(ev.enabled).then(brain.forViewer(function (r) { state.core.feed(FK.discovery, r, 0); requestFrame(); })).catch(function () {});
+        loadDiscovery().catch(function () {});
       }
       requestFrame();
     } else if (kind === "household_prefs") {

@@ -1220,7 +1220,12 @@ fn parse_addon_entry(value: toml::Value) -> AddonSecret {
     }
     match AddonSecret::deserialize(value.clone()) {
         Ok(addon) if addon.url.trim().is_empty() => preserve(&value, "addon url is missing".into()),
-        Ok(addon) => addon,
+        Ok(mut addon) => {
+            match addon.catalogs.take().map(velvet_plugins::clean_catalog_selection).transpose() {
+                Ok(catalogs) => AddonSecret { catalogs, ..addon },
+                Err(problem) => preserve(&value, problem),
+            }
+        }
         Err(_) => preserve(
             &value,
             "expected url and name as strings, allow_private_network, allow_p2p_engine and playback_links as true/false, timeout_ms as an integer, catalogs as a list of strings"
@@ -1513,13 +1518,15 @@ fn apply_addon_env(secrets: &mut SecretConfig, vars: impl IntoIterator<Item = (S
         addon.from_env = true;
         addon.problem = None;
         addon.preserved_toml = None;
-        // A different install link must not inherit a saved sample. Apply
+        // A different install link must not inherit a saved sample or the
+        // shelves picked from another manifest. Apply
         // the explicit environment setting below regardless of env order.
         if values
             .iter()
             .any(|(suffix, value)| *suffix == "_URL" && value != &addon.url)
         {
             addon.playback_links = false;
+            addon.catalogs = None;
         }
         for (suffix, value) in values {
             match suffix {
@@ -1889,40 +1896,6 @@ url = "https://n.example.com/x"
     }
 
     #[test]
-    fn saved_addon_catalog_selections_survive_config_reload() {
-        let dir = temp_path("addon-catalog-selections");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("secrets.toml");
-        let mut secrets = SecretConfig::default();
-        for (id, catalogs) in [
-            ("selected", Some(vec!["anime:trending".to_string()])),
-            ("disabled", Some(vec![])),
-            ("default", None),
-        ] {
-            secrets.addons.insert(
-                id.into(),
-                AddonSecret {
-                    url: "https://catalog.example.com/manifest.json".into(),
-                    catalogs,
-                    ..Default::default()
-                },
-            );
-        }
-        write_secrets_atomic(&path, &secrets).unwrap();
-        let loaded = read_secrets_file(&path).unwrap();
-        for (id, addon) in &secrets.addons {
-            assert_eq!(loaded.addons[id].problem, None, "{id}");
-            assert_eq!(&loaded.addons[id].catalogs, &addon.catalogs, "{id}");
-        }
-        let wrong: toml::Value =
-            toml::from_str("url = 'https://catalog.example.com'\ncatalogs = 'anime:trending'\n")
-                .unwrap();
-        let problem = parse_addon_entry(wrong).problem.unwrap();
-        assert!(problem.contains("catalogs"), "{problem}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn addon_playback_hint_is_specific_to_the_saved_url() {
         let mut secrets = SecretConfig::default();
         let addon = parse_addon_entry(
@@ -2054,6 +2027,76 @@ url = "https://n.example.com/x"
             secrets.addons["bad"].problem.as_deref(),
             Some("ALLOW_P2P_ENGINE must be true or false")
         );
+    }
+
+    /// Catalog choices survive a save, a restart and an unrelated rewrite.
+    /// An empty list (show none) stays distinct from no choice at all.
+    #[test]
+    fn addon_catalog_choices_round_trip_through_secrets_toml() {
+        let dir = temp_path("addon-catalogs");
+        let path = dir.join("secrets.toml");
+        let choices = [
+            ("none", Some(vec![])),
+            ("top", Some(vec!["movie:top".to_string()])),
+            ("unset", None),
+        ];
+        let mut secrets = SecretConfig::default();
+        for (id, catalogs) in &choices {
+            set_addon(
+                &mut secrets,
+                id,
+                AddonSecret {
+                    url: format!("https://{id}.example.com/SECRETCFG"),
+                    catalogs: catalogs.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        write_secrets_atomic(&path, &secrets).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("catalogs = []"), "{written}");
+        assert!(written.contains("catalogs = [\"movie:top\"]"), "{written}");
+        for _ in 0..2 {
+            let mut reloaded = load_secrets(&path).unwrap();
+            for (id, catalogs) in &choices {
+                let addon = &reloaded.addons[*id];
+                assert_eq!(addon.problem, None, "{id}");
+                assert!(!addon.managed_on_host(), "{id}");
+                assert_eq!(&addon.catalogs, catalogs, "{id}");
+            }
+            assert_eq!(velvet_plugins::describe_addons(&reloaded.addons).len(), 3);
+            reloaded.tmdb_api_key = Some("unrelated".into());
+            write_secrets_atomic(&path, &reloaded).unwrap();
+        }
+
+        let parse = |catalogs: &str| {
+            parse_addon_entry(
+                toml::from_str(&format!(
+                    "url = \"https://aio.example.com/SECRETCFG\"\ncatalogs = {catalogs}\n"
+                ))
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            parse("[\" movie:top \", \"movie:top\", \"tv:mdblist:12\"]").catalogs,
+            Some(vec!["movie:top".into(), "tv:mdblist:12".into()])
+        );
+        let too_many = format!("[{}]", "\"movie:top\",".repeat(33));
+        for bad in [
+            "\"movie:top\"",
+            "[1]",
+            "[\"top\"]",
+            "[\"channel:live\"]",
+            "[\"movie:..\"]",
+            too_many.as_str(),
+        ] {
+            let addon = parse(bad);
+            let problem = addon.problem.expect(bad);
+            assert!(problem.contains("catalogs"), "{bad}: {problem}");
+            assert!(!problem.contains("SECRETCFG"));
+            assert!(addon.preserved_toml.is_some(), "kept as written: {bad}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

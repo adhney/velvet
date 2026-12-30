@@ -44,7 +44,6 @@ use std::time::Duration;
 
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use url::{Host, Url};
 use velvet_proto::net::{is_local_hostname, is_public_ip};
 use velvet_proto::{AddonInfo, AddonPlayResult, MediaKind, ProviderStatus};
@@ -195,7 +194,8 @@ impl AddonSecret {
         }
     }
 
-    /// True when `url`, a normalized addon URL, is the one already saved here.
+    /// True when `url`, a normalized addon URL, is the one already saved here,
+    /// also when that one was written by hand.
     pub fn has_url(&self, url: &str) -> bool {
         self.url == url
             || normalize_addon_url(&self.url, self.scope())
@@ -327,12 +327,6 @@ impl AddonUrl {
         self.base.as_str()
     }
 
-    /// Opaque tag that changes with the URL, for keys that may be stored.
-    pub(crate) fn fingerprint(&self) -> String {
-        let digest = Sha256::digest(self.secret_str().as_bytes());
-        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
-    }
-
     /// The normalized base path (secret part of the URL), without the
     /// trailing slash.
     pub(crate) fn secret_path(&self) -> &str {
@@ -362,7 +356,7 @@ impl AddonUrl {
         }
     }
 
-    fn join(&self, segments: &[&str]) -> Url {
+    pub(crate) fn join(&self, segments: &[&str]) -> Url {
         let mut url = self.base.clone();
         if let Ok(mut path) = url.path_segments_mut() {
             path.pop_if_empty().extend(segments);
@@ -618,6 +612,9 @@ pub(crate) struct StremioAddon {
     /// Which configuration of this addon id this is ([`Incarnations`]).
     /// Zero until the addon is published in a host's routes.
     pub(crate) incarnation: u64,
+    /// Like `incarnation`, but it also changes with the catalog selection:
+    /// a catalog page only counts while the epoch it was asked in lasts.
+    pub(crate) catalog_epoch: u64,
 }
 
 /// Numbers each configured addon, so that what was made for one
@@ -637,6 +634,10 @@ pub(crate) struct StremioAddon {
 pub(crate) struct Incarnations {
     /// Addon id -> its base URL, what the host allowed it, and its number.
     live: HashMap<String, (Arc<str>, HostGrants, u64)>,
+    /// Addon id -> its incarnation, catalog selection and catalog epoch.
+    shelves: HashMap<String, (u64, Option<Vec<String>>, u64)>,
+    /// The last catalog epoch handed out, never reused either.
+    last_epoch: u64,
     /// Completed ticket resolutions per incarnation, newest first. Only
     /// fixed codes and the monotonic time of the answer belong here.
     recent: HashMap<u64, VecDeque<(tokio::time::Instant, &'static str)>>,
@@ -665,6 +666,7 @@ impl Incarnations {
     /// every addon that is not among them.
     pub(crate) fn assign(&mut self, addons: &[Arc<StremioAddon>]) -> Vec<Arc<StremioAddon>> {
         let mut live = HashMap::with_capacity(addons.len());
+        let mut shelves = HashMap::with_capacity(addons.len());
         let numbered = addons
             .iter()
             .map(|addon| {
@@ -680,8 +682,19 @@ impl Incarnations {
                     }
                 };
                 live.insert(addon.id.clone(), (base, grants, number));
+                let epoch = match self.shelves.get(&addon.id) {
+                    Some((of, picked, epoch)) if *of == number && *picked == addon.catalogs => {
+                        *epoch
+                    }
+                    _ => {
+                        self.last_epoch += 1;
+                        self.last_epoch
+                    }
+                };
+                shelves.insert(addon.id.clone(), (number, addon.catalogs.clone(), epoch));
                 Arc::new(StremioAddon {
                     incarnation: number,
+                    catalog_epoch: epoch,
                     ..(**addon).clone()
                 })
             })
@@ -689,6 +702,7 @@ impl Incarnations {
         self.recent
             .retain(|number, _| live.values().any(|(_, _, n)| n == number));
         self.live = live;
+        self.shelves = shelves;
         numbered
     }
 
@@ -729,6 +743,19 @@ impl Incarnations {
 }
 
 impl StremioAddon {
+    /// Names the configuration (URL and network scope) this addon's cached
+    /// feed pages were fetched from, stable across restarts. A digest, so the
+    /// secret URL itself never reaches the database.
+    pub(crate) fn source_tag(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"velvet-addon-source\0");
+        hasher.update([u8::from(self.scope == NetworkScope::PrivateOptIn)]);
+        hasher.update(self.url.secret_str().as_bytes());
+        let digest = hasher.finalize();
+        digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     pub(crate) fn info(&self, status: ProviderStatus) -> AddonInfo {
         AddonInfo {
             id: self.id.clone(),
@@ -804,6 +831,7 @@ pub(crate) fn resolve_addons(
                 allow_p2p_engine: secret.allow_p2p_engine,
                 catalogs: secret.catalogs.clone(),
                 incarnation: 0,
+                catalog_epoch: 0,
             })),
             (problem, normalized) => {
                 let problem = problem.unwrap_or_else(|| match &normalized {
@@ -1335,7 +1363,7 @@ pub(crate) async fn sample_streams(
     Ok(sample)
 }
 
-/// A fetched manifest: what probes report and what scrapes route by.
+/// Outcome of a manifest probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestProbe {
     /// Sanitized manifest name, when present.
@@ -1344,19 +1372,31 @@ pub struct ManifestProbe {
     pub has_streams: bool,
     /// Catalog-only manifests are valid and appear in discovery.
     pub has_catalogs: bool,
+    /// The capabilities this probe read, so configuring the probed URL does
+    /// not fetch the same manifest again ([`crate::PluginHost::seed_addon_manifest`]).
+    pub(crate) caps: Option<Arc<crate::addon_caps::ManifestCaps>>,
+}
+
+/// A fetched manifest: what probes report and what scrapes route by.
+#[derive(Debug)]
+pub(crate) struct FetchedManifest {
+    pub(crate) probe: ManifestProbe,
     /// `None` when the manifest has no usable `resources` / `catalogs`.
     pub(crate) caps: Option<crate::addon_caps::ManifestCaps>,
 }
 
-impl ManifestProbe {
+impl FetchedManifest {
     /// A usable addon offers `stream`, `subtitles`, and/or `catalog`
     /// (catalog-only and subtitle-only addons are valid).
-    pub(crate) fn usable(self) -> Result<Self, AddonError> {
+    pub(crate) fn usable(&self) -> Result<ManifestProbe, AddonError> {
         match &self.caps {
             Some(caps)
-                if caps.stream.is_some() || caps.subtitles.is_some() || caps.offers_catalog =>
+                if caps.stream.is_some()
+                    || caps.subtitles.is_some()
+                    || caps.offers_catalog
+                    || !caps.catalogs.is_empty() =>
             {
-                Ok(self)
+                Ok(self.probe.clone())
             }
             _ => Err(AddonError::NotStremioAddon),
         }
@@ -1369,7 +1409,7 @@ pub(crate) async fn fetch_manifest(
     transport: &dyn HttpTransport,
     url: &AddonUrl,
     scope: NetworkScope,
-) -> Result<ManifestProbe, AddonError> {
+) -> Result<FetchedManifest, AddonError> {
     let body = get_body(
         transport,
         url.manifest_url(),
@@ -1385,10 +1425,15 @@ pub(crate) async fn fetch_manifest(
         return Err(AddonError::NotStremioAddon);
     }
     let caps = manifest.caps();
-    Ok(ManifestProbe {
-        name: manifest.name.as_deref().and_then(sanitize_label),
-        has_streams: caps.as_ref().is_some_and(|caps| caps.stream.is_some()),
-        has_catalogs: caps.as_ref().is_some_and(|caps| caps.offers_catalog),
+    Ok(FetchedManifest {
+        probe: ManifestProbe {
+            name: manifest.name.as_deref().and_then(sanitize_label),
+            has_streams: caps.as_ref().is_some_and(|caps| caps.stream.is_some()),
+            has_catalogs: caps
+                .as_ref()
+                .is_some_and(|caps| caps.offers_catalog || !caps.catalogs.is_empty()),
+            caps: caps.clone().map(Arc::new),
+        },
         caps,
     })
 }
@@ -1757,6 +1802,8 @@ pub(crate) struct WireManifest {
     offers_streams: bool,
     /// Any `resources` entry is the subtitles resource.
     offers_subtitles: bool,
+    /// Any `resources` entry is the catalog resource, or `catalogs` is set.
+    offers_catalogs: bool,
     types: Option<Vec<String>>,
     id_prefixes: Option<crate::addon_caps::Prefixes>,
     resources: Option<crate::addon_caps::WireResources>,
@@ -1831,6 +1878,8 @@ impl<'de> Deserialize<'de> for WireManifest {
                     .resources
                     .as_ref()
                     .is_some_and(|r| r.subtitles.is_some());
+                out.offers_catalogs = out.resources.as_ref().is_some_and(|r| r.catalog.is_some())
+                    || !out.catalogs.is_empty();
                 Ok(out)
             }
         }
@@ -4427,26 +4476,6 @@ mod tests {
         assert!(caps.offers_catalog);
         assert_eq!(caps.catalogs.len(), 2);
         assert!(caps.catalogs.iter().all(|c| c.supports_skip));
-        let needs_input = decode(
-            r#"{"name":"Cinemeta","resources":["catalog"],"catalogs":[
-                {"type":"movie","id":"search","name":"Search","extra":[{"name":"search","isRequired":true}]},
-                {"type":"movie","id":"year","name":"New","extraSupported":["genre","skip"],"extraRequired":["genre"]},
-                {"type":"movie","id":"pages","name":"Pages","extra":[{"name":"skip","isRequired":true},{"name":"genre","isRequired":false}]},
-                {"type":"movie","id":"plain","name":"Plain","extra":[{"name":"search"}],"extraRequired":[]}
-            ]}"#,
-        );
-        let kept: Vec<_> = needs_input
-            .caps()
-            .unwrap()
-            .catalogs
-            .into_iter()
-            .map(|c| (c.id, c.supports_skip))
-            .collect();
-        assert_eq!(
-            kept,
-            [("pages".into(), true), ("plain".into(), false)],
-            "a catalog that requires anything but `skip` can't be a shelf"
-        );
         let lists = decode(
             r#"{"name":"MDBList","resources":["catalog"],"catalogs":[
                 {"type":"movie","id":"mdblist:12345","name":"My List"},
@@ -4463,10 +4492,13 @@ mod tests {
             "colon ids are kept, path separators are not"
         );
         assert!(
-            ManifestProbe {
-                name: Some("Cinemeta".into()),
-                has_streams: false,
-                has_catalogs: true,
+            FetchedManifest {
+                probe: ManifestProbe {
+                    name: Some("Cinemeta".into()),
+                    has_streams: false,
+                    has_catalogs: true,
+                    caps: None,
+                },
                 caps: Some(caps),
             }
             .usable()
@@ -5061,6 +5093,7 @@ mod tests {
             allow_p2p_engine: false,
             catalogs: None,
             incarnation: 1,
+            catalog_epoch: 1,
         }
     }
 
@@ -6476,6 +6509,26 @@ mod tests {
             ..(*addon("aio2", BASE, public)).clone()
         })]);
         assert_eq!(numbers(&allowed), [8]);
+        // Another choice of shelves is the same addon, but its catalog pages
+        // start over; so do those of a new incarnation.
+        let picking = |id: &str, picked: Option<&[&str]>| {
+            Arc::new(StremioAddon {
+                catalogs: picked.map(|keys| keys.iter().map(|k| k.to_string()).collect()),
+                ..(*addon(id, BASE, public)).clone()
+            })
+        };
+        let mut seen = Vec::new();
+        for picked in [None, Some(&["movie:top"][..]), Some(&[]), None] {
+            let once = incarnations.assign(&[picking("aio2", picked)]);
+            let twice = incarnations.assign(&[picking("aio2", picked)]);
+            assert_eq!(numbers(&once), [9]);
+            assert_eq!(once[0].catalog_epoch, twice[0].catalog_epoch);
+            assert!(!seen.contains(&once[0].catalog_epoch));
+            seen.push(once[0].catalog_epoch);
+        }
+        incarnations.assign(&[]);
+        let readded = incarnations.assign(&[picking("aio2", None)]);
+        assert!(!seen.contains(&readded[0].catalog_epoch));
         assert!(!format!("{incarnations:?}").contains("SENTINEL"));
     }
 

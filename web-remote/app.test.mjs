@@ -11195,6 +11195,674 @@ test("reception ledger, opt-in community reviews, spoiler curtain, and series fo
   assert.equal(node("setup-reviews").getAttribute("aria-checked"), "false");
 });
 
+const ADDON_LISTS = {
+  id: "lists", name: "Lists", origin: "https://lists.example.com", status: "ok",
+  catalogs: [
+    { key: "movie:top", name: "Top Movies", section: "movies", enabled: true, url: "https://secret.example.com" },
+    { key: "series:mdblist:12", name: "Hot Series", section: "tv", enabled: false },
+    { key: "anime:cours", name: "", section: "anime", enabled: false },
+    { key: "movie:top", name: "Duplicate", section: "movies", enabled: true },
+    { key: "movie:../../x", name: "Bad key", section: "movies", enabled: true },
+    { key: "channel:live", name: "Unknown section", section: "channels", enabled: true },
+    null,
+  ],
+};
+const SETUP_READY = {
+  needs_setup: false, setup_token_required: false, setup_unlocked: true, scraper_plugin_installed: true,
+  slots: [{ slot: "tmdb", label: "TMDb", role: "catalog", auth_mode: "api_key", configured: true }],
+};
+
+test("addon catalogs render as checkboxes, save the full pick, and roll back when the brain refuses", async () => {
+  let refuse = null;
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, SETUP_READY),
+    "GET /api/v1/setup/addons": () => jsonReply(200, { builtin_scrapers: true, max_addons: 16, addons: [
+      ADDON_LISTS,
+      { ...ADDON_LISTS, id: "host", name: "Host lists", managed_on_host: true },
+      { id: "aio", name: "AIOStreams", status: "ok" },
+    ] }),
+    "POST /api/v1/setup/addons": (body) => {
+      if (refuse) return refuse;
+      const catalogs = ADDON_LISTS.catalogs.filter(Boolean).map((c) => ({ ...c, enabled: body.catalogs.includes(c.key) }));
+      return jsonReply(200, { id: body.id, persisted: true, addon: { ...ADDON_LISTS, status: "unchecked", catalogs } });
+    },
+  });
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  const [lists, host, aio] = byClass(section, "addon-card");
+  for (const node of [section, lists, host, aio]) node.isConnected = true; // the stub DOM never sets it
+  const boxes = (card) => findAll(card, (node) => node.type === "checkbox");
+  const state = (card) => plain(boxes(card).map((b) => [b.dataset.action, b.checked, b.disabled]));
+
+  assert.deepEqual(state(lists), [
+    ["catalog:movie:top", true, false],
+    ["catalog:series:mdblist:12", false, false],
+    ["catalog:anime:cours", false, false],
+  ]);
+  const text = textOf(lists);
+  for (const shown of ["Catalogs on Lists", "1 of 3", "Top Movies", "Hot Series", "anime:cours"]) {
+    assert.ok(text.includes(shown), shown);
+  }
+  assert.deepEqual(plain(byClass(lists, "addon-catalogs-heading").map((h) => h.textContent)), ["Movies", "Series", "Anime"]);
+  assert.equal(byClass(byClass(lists, "addon-catalogs")[0], "slot-tag").length, 0, "headings instead of a pill per row");
+  assert.doesNotMatch(text, /secret\.example|Duplicate|Bad key|Unknown section/);
+  assert.ok(boxes(host).length === 3 && boxes(host).every((b) => b.disabled), "host-managed picks are read-only");
+  assert.equal(boxes(aio).length, 0);
+
+  // Tick a second one: it shows at once, the whole pick is sent, and nothing locks while it saves.
+  const tick = (index, on) => {
+    const box = boxes(lists)[index];
+    box.checked = on;
+    box.dispatch("change");
+  };
+  const savingRows = () => plain(byClass(lists, "profile-library-item").map((row) => row.dataset.saving));
+  tick(1, true);
+  assert.ok(boxes(lists).every((b) => !b.disabled));
+  assert.deepEqual(savingRows(), ["false", "true", "false"], "only the ticked row says it is saving");
+  assert.match(textOf(lists), /2 of 3/);
+  await settle();
+  assert.deepEqual(savingRows(), ["false", "false", "false"]);
+  const posts = () => calls.filter((c) => c.method === "POST" && c.url === "/api/v1/setup/addons").map((c) => c.body);
+  assert.deepEqual(plain(posts()), [{ id: "lists", catalogs: ["movie:top", "series:mdblist:12"], validate: false }]);
+  assert.deepEqual(state(lists).map((row) => row.slice(1)), [[true, false], [true, false], [false, false]]);
+  assert.match(textOf(lists), /2 of 3/);
+  assert.match(textOf(lists), /Connected|Verified|Ready|OK/i, "saving shelves does not reset the addon's own status");
+
+  // Untick all: an explicit empty list, not "no choice".
+  tick(0, false);
+  await settle();
+  tick(1, false);
+  await settle();
+  assert.deepEqual(plain(posts().at(-1).catalogs), []);
+  assert.match(textOf(lists), /0 of 3/);
+
+  // Refused: the box un-ticks, and why is said right under the heading and in a toast.
+  refuse = jsonReply(500, { code: "INTERNAL", error: "could not update addons" });
+  const note = byClass(lists, "addon-catalogs-error")[0];
+  const scrolls = [];
+  note.scrollIntoView = (options) => scrolls.push(options);
+  tick(2, true);
+  assert.deepEqual(state(lists)[2], ["catalog:anime:cours", true, false]);
+  await settle();
+  assert.deepEqual(state(lists)[2], ["catalog:anime:cours", false, false]);
+  assert.match(textOf(note), /could not update addons/);
+  assert.equal(note.children[0].getAttribute("role"), "alert");
+  assert.ok(byClass(lists, "addon-catalogs")[0].contains(note));
+  assert.deepEqual(plain(scrolls), [{ block: "nearest" }]);
+  assert.match(remote.elementById("toast-text").textContent, /could not update addons/);
+  // The next tick clears it.
+  refuse = null;
+  tick(2, true);
+  assert.equal(textOf(note), "");
+  await settle();
+  tick(2, false);
+  await settle();
+
+  // A lapsed setup session asks for the token instead of printing an error on the card.
+  refuse = jsonReply(401, { code: "SETUP_TOKEN_REQUIRED", error: "setup token required" });
+  tick(2, true);
+  await settle();
+  assert.equal(remote.elementById("setup-token-gate").hidden, false);
+  assert.doesNotMatch(textOf(section), /setup token required/);
+});
+
+/** An addon section with `addons`, and saves that wait until the test answers them. */
+async function catalogCards(addons, routes = {}) {
+  const saves = [];
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, SETUP_READY),
+    "GET /api/v1/setup/addons": () => jsonReply(200, { addons }),
+    "POST /api/v1/setup/addons": (body) => new Promise((answer) => {
+      const addon = addons.find((a) => a.id === body.id);
+      saves.push({
+        picked: plain(body.catalogs),
+        ok: () => answer(jsonReply(200, {
+          id: body.id, addon: { ...addon, catalogs: addon.catalogs.map((c) => ({ ...c, enabled: body.catalogs.includes(c.key) })) },
+        })),
+        fail: (status = 500) => answer(jsonReply(status, { code: "INTERNAL", error: "disk is full" })),
+      });
+    }),
+    ...routes,
+  });
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  section.isConnected = true;
+  const cards = byClass(section, "addon-card");
+  for (const card of cards) card.isConnected = true;
+  const box = (key) => findAll(section, (node) => node.dataset?.action === `catalog:${key}`)[0];
+  const tick = (key, on) => {
+    const node = box(key);
+    node.focus();
+    node.checked = on;
+    node.dispatch("change");
+    return node;
+  };
+  const on = () => plain(findAll(section, (node) => node.type === "checkbox" && node.checked).map((node) => node.dataset.action.slice(8)));
+  return { api, remote, calls, section, cards, saves, box, tick, on };
+}
+const catalogsNamed = (count, enabled = []) => Array.from({ length: count }, (_, i) => ({
+  key: `movie:c${i}`, name: `Catalog ${i}`, section: ["movies", "tv", "anime"][i % 3], enabled: enabled.includes(i),
+}));
+
+test("rapid catalog ticks are kept, sent as one follow-up save, and never lose focus", async () => {
+  const { remote, saves, tick, on } = await catalogCards([{ id: "lists", name: "Lists", status: "ok", catalogs: catalogsNamed(4) }]);
+  const first = tick("movie:c0", true);
+  assert.equal(saves.length, 1);
+  assert.equal(remote.focused(), first);
+  tick("movie:c1", true);
+  tick("movie:c2", true);
+  tick("movie:c1", false);
+  const last = tick("movie:c3", true);
+  assert.equal(saves.length, 1, "further ticks wait for the save under way");
+  assert.deepEqual(on().sort(), ["movie:c0", "movie:c2", "movie:c3"]);
+
+  saves[0].ok();
+  await settle();
+  assert.deepEqual(saves.map((s) => s.picked), [["movie:c0"], ["movie:c0", "movie:c2", "movie:c3"]]);
+  assert.equal(on().length, 3, "the first answer does not undo the newer ticks");
+  assert.equal(remote.focused(), last);
+  saves[1].ok();
+  await settle();
+  assert.equal(on().length, 3);
+  assert.equal(saves.length, 2);
+  assert.equal(remote.focused(), last);
+
+  // Put back while the save is on its way: the final pick is what the brain hears last.
+  tick("movie:c0", false);
+  tick("movie:c0", true);
+  saves[2].ok();
+  await settle();
+  assert.deepEqual(saves[3].picked, ["movie:c0", "movie:c2", "movie:c3"]);
+  // The brain fell over: back to what it last confirmed, which is the pick without c0.
+  saves[3].fail();
+  await settle();
+  assert.equal(on().length, 2);
+  assert.match(remote.elementById("toast-text").textContent, /disk is full/);
+});
+
+test("an addon list read before a pick was saved cannot undo it", async () => {
+  const addons = [{ id: "lists", name: "Lists", status: "ok", catalogs: catalogsNamed(3) }];
+  const reads = [];
+  let hold = false;
+  const { api, saves, tick, on, calls } = await catalogCards(addons, {
+    "GET /api/v1/setup/addons": () => {
+      const old = jsonReply(200, structuredClone({ addons }));
+      return hold ? new Promise((answer) => reads.push(() => answer(old))) : old;
+    },
+  });
+  const listings = () => calls.filter((c) => c.method === "GET" && c.url === "/api/v1/setup/addons").length;
+  const commit = () => {
+    addons[0].catalogs = addons[0].catalogs.map((c) => ({ ...c, enabled: saves.at(-1).picked.includes(c.key) }));
+    saves.at(-1).ok();
+  };
+
+  // Asked for before the tick, answered after the save.
+  hold = true;
+  api.loadAddons();
+  tick("movie:c0", true);
+  commit();
+  await settle();
+  hold = false;
+  const before = listings();
+  reads.shift()();
+  await settle();
+  assert.deepEqual(on(), ["movie:c0"]);
+  assert.equal(listings(), before + 1, "a current list is read instead");
+
+  // Asked for and answered while the save is on its way.
+  tick("movie:c1", true);
+  api.loadAddons();
+  await settle();
+  assert.equal(on().length, 2);
+  commit();
+  await settle();
+  assert.equal(on().length, 2);
+});
+
+test("a long catalog list folds, opens in place and stays open while it is edited", async () => {
+  const { section, cards, saves, tick } = await catalogCards([
+    { id: "big", name: "Big", status: "ok", catalogs: catalogsNamed(12, [1, 4, 7]) },
+    { id: "all", name: "All on", status: "ok", catalogs: catalogsNamed(12, [...Array(12).keys()]) },
+    { id: "none", name: "None on", status: "ok", catalogs: catalogsNamed(7) },
+    { id: "small", name: "Small", status: "ok", catalogs: catalogsNamed(6) },
+  ]);
+  const shown = (card) => plain(byClass(card, "profile-library-item").filter((row) => !row.hidden).map((row) => row.children[1].textContent));
+  const headings = (card) => plain(byClass(card, "addon-catalogs-group").filter((g) => !g.hidden).map((g) => g.children[0].textContent));
+  const toggle = (card) => findAll(card, (node) => node.dataset?.action === "catalogs-toggle")[0];
+  const [big, all, none, small] = cards;
+  assert.deepEqual(shown(big), ["Catalog 1", "Catalog 4", "Catalog 7"], "the ones that are on");
+  assert.deepEqual(headings(big), ["Series"], "no heading without rows");
+  assert.equal(shown(all).length, 6);
+  assert.equal(shown(none).length, 3);
+  assert.equal(shown(small).length, 6);
+  assert.equal(toggle(small), undefined);
+  assert.equal(toggle(big).textContent, "Show all 12 catalogs");
+  assert.equal(toggle(big).getAttribute("aria-expanded"), "false");
+
+  // Folded, a catalog that is switched off stays where it is until the list is folded again.
+  tick("movie:c1", false);
+  assert.equal(shown(big).length, 3);
+  saves.at(-1).ok();
+  await settle();
+  assert.equal(shown(big).length, 3);
+
+  const button = toggle(big);
+  button.focus();
+  button.dispatch("click");
+  assert.equal(shown(big).length, 12);
+  assert.deepEqual(headings(big), ["Movies", "Series", "Anime"]);
+  assert.equal(toggle(big).textContent, "Show fewer");
+  assert.equal(toggle(big).getAttribute("aria-expanded"), "true");
+  tick("movie:c0", true);
+  assert.equal(shown(big).length, 12, "open while saving");
+  saves.at(-1).ok();
+  await settle();
+  assert.equal(shown(big).length, 12, "and after");
+  toggle(big).dispatch("click");
+  assert.deepEqual(shown(big), ["Catalog 0", "Catalog 4", "Catalog 7"]);
+  // Verify and Remove come right after the list.
+  assert.deepEqual(plain(findAll(big, (n) => ["verify", "remove"].includes(n.dataset?.action)).map((n) => textOf(n).trim())), ["Verify", "Remove"]);
+  assert.equal(byClass(section, "addon-catalog-name")[0].title, "Catalog 0");
+});
+
+test("checking an addon that lost its catalogs clears its picks", async () => {
+  let reply = { valid: true, status: "ok" };
+  const { section, on } = await catalogCards([{ id: "lists", name: "Lists", status: "ok", catalogs: catalogsNamed(3, [0]) }], {
+    "POST /api/v1/setup/addons/validate": () => jsonReply(200, { id: "lists", ...reply }),
+  });
+  const verify = async () => {
+    findAll(section, (node) => node.dataset?.action === "verify")[0].dispatch("click");
+    await settle();
+  };
+  await verify();
+  assert.deepEqual(on(), ["movie:c0"], "a brain that says nothing about catalogs changes nothing");
+  reply = { valid: false, status: "unreachable", catalogs: [] };
+  await verify();
+  assert.deepEqual(on(), ["movie:c0"], "nor does a failed check");
+  reply = { valid: true, status: "ok", catalogs: [] };
+  await verify();
+  assert.equal(byClass(section, "addon-catalogs").length, 0);
+});
+
+test("a save that lands after a check does not bring back catalogs the addon dropped", async () => {
+  let catalogs = [];
+  const { section, saves, tick, box, on, calls } = await catalogCards([{ id: "lists", name: "Lists", status: "ok", catalogs: catalogsNamed(3, [0]) }], {
+    "POST /api/v1/setup/addons/validate": () => jsonReply(200, { id: "lists", valid: true, status: "ok", catalogs }),
+  });
+  const verify = async () => {
+    findAll(section, (node) => node.dataset?.action === "verify")[0].dispatch("click");
+    await settle();
+  };
+
+  // One catalog is left: the late answer still counts as the pick, but not as the list.
+  tick("movie:c1", true);
+  tick("movie:c2", true);
+  catalogs = catalogsNamed(2, [0]);
+  await verify();
+  assert.equal(box("movie:c2"), undefined);
+  saves[0].ok();
+  await settle();
+  assert.equal(box("movie:c2"), undefined);
+  assert.deepEqual(on().sort(), ["movie:c0", "movie:c1"]);
+  assert.equal(saves.length, 1, "a tick on a catalog that is gone is not sent");
+
+  // None are left, whether the save works out or not.
+  for (const finish of ["ok", "fail"]) {
+    catalogs = catalogsNamed(2, [0, 1]);
+    await verify();
+    tick("movie:c1", false);
+    catalogs = [];
+    await verify();
+    assert.equal(byClass(section, "addon-catalogs").length, 0);
+    saves.at(-1)[finish]();
+    await settle();
+    assert.equal(byClass(section, "addon-catalogs").length, 0, finish);
+  }
+  assert.equal(calls.filter((c) => c.method === "POST" && c.url === "/api/v1/setup/addons").length, 3);
+});
+
+test("switching off the open shelf brings the shelf that takes over into view", async () => {
+  const shelf = (id, label) => ({ id, label, section: "movies", group: "list" });
+  const GEMS = shelf("hidden_gems", "Hidden Gems");
+  const TOP = shelf("addoncat:lists:movie:top", "Lists: The Top Two Hundred and Fifty Movies of All Time");
+  const LAST = shelf("addoncat:lists:movie:last", "Last");
+  let categories = [GEMS, TOP, LAST];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      if (url === "/api/v1/discovery") return jsonReply(200, { categories });
+      return jsonReply(200, { items: [], rails: [], has_more: false, categories: [] });
+    },
+  });
+  const { api } = remote;
+  const row = remote.elementById("shelf-chips");
+  // 200px wide, every chip 100px, laid out from the current scroll position.
+  let scroll = 0;
+  Object.defineProperty(row, "scrollLeft", { get: () => scroll, set: (x) => { scroll = x; } });
+  row.getBoundingClientRect = () => ({ left: 0, width: 200 });
+  const place = row.replaceChildren;
+  row.replaceChildren = (...chips) => {
+    place(...chips);
+    chips.forEach((chip, i) => { chip.getBoundingClientRect = () => ({ left: i * 100 - scroll, width: 100 }); });
+  };
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  remote.elementById("shelf-groups").children.find((c) => c.textContent === "Lists").dispatch("click");
+  const checked = () => row.children.find((c) => c.getAttribute("aria-checked") === "true");
+  assert.equal(checked().textContent, "Hidden Gems");
+  assert.equal(scroll, -50, "centered (a browser clamps this to 0)");
+
+  const top = row.children[1];
+  assert.equal(top.title, TOP.label);
+  assert.equal(top.getAttribute("aria-label"), TOP.label);
+  row.children[2].dispatch("click");
+  await settle();
+  scroll = 170; // where the viewer left the row
+
+  // A shelf left of the open one goes away and comes back: the open one stays put on screen.
+  const left = () => checked().getBoundingClientRect().left;
+  assert.equal(left(), 30);
+  categories = [GEMS, LAST];
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.equal(checked().textContent, "Last");
+  assert.equal(left(), 30);
+  assert.equal(scroll, 70);
+  categories = [GEMS, TOP, LAST];
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.equal(left(), 30);
+  assert.equal(scroll, 170);
+
+  // One right of it does not move the row at all.
+  row.children[0].dispatch("click");
+  await settle();
+  scroll = 10;
+  categories = [GEMS, LAST];
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.equal(checked().textContent, "Hidden Gems");
+  assert.equal(scroll, 10);
+  row.children[1].dispatch("click");
+  await settle();
+
+  // The open one goes away: whatever is open now is under the needle.
+  categories = [GEMS, TOP];
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.equal(checked().textContent, "Hidden Gems");
+  assert.equal(scroll, -50);
+});
+
+test("IMDb-only titles from an addon open, list their episodes and go on under the TMDb id", async () => {
+  const calls = [];
+  const episode = (season, number, title) => ({ season, episode: number, title });
+  const seasons = [{ season_number: 1, episode_count: 2 }, { season_number: 2, episode_count: 1 }];
+  const answers = {
+    "/api/v1/series/tt0944947": {
+      item: { id: "series:1399", kind: "series", title: "Thrones", ids: { tmdb: 1399, imdb: "tt0944947" } },
+      seasons, active_season: 1, episodes: [episode(1, 1, "Winter"), episode(1, 2, "Kingsroad")],
+      next_up: { season: 1, episode: 1 },
+    },
+    "/api/v1/series/1399/season/2": { episodes: [episode(2, 1, "North")] },
+    // No TMDb: the brain keeps the IMDb id.
+    "/api/v1/series/tt0000001": {
+      item: { id: "series:tt0000001", kind: "series", title: "Rare", ids: { tmdb: null, imdb: "tt0000001" } },
+      seasons, active_season: 1, episodes: [episode(1, 1, "One")],
+    },
+    "/api/v1/series/tt0000001/season/2": { episodes: [episode(2, 1, "Two")] },
+    "/api/v1/media/movie%3Att0133093": { id: "movie:603", kind: "movie", title: "Matrix", ids: { tmdb: 603, imdb: "tt0133093" } },
+  };
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      calls.push(String(url));
+      if (url === "/api/v1/series/tt0000002") return jsonReply(404, { code: "NO_EPISODE_LIST", error: "no episode list for this show" });
+      return Object.hasOwn(answers, url) ? jsonReply(200, answers[url]) : jsonReply(404, {});
+    },
+  });
+  const { api } = remote;
+  const node = (id) => remote.elementById(id);
+  const open = async (id, kind, title) => {
+    api.openTitle(api.titleFromItem({ id, kind, title }));
+    await settle(20);
+  };
+  const listed = () => textOf(node("episode-list"));
+  const pickSeason = async (index) => {
+    node("season-pills").children[index].dispatch("click");
+    await settle(20);
+  };
+
+  await open("series:tt0944947", "series", "Thrones");
+  assert.equal(node("title-episodes").hidden, false);
+  assert.match(listed(), /Winter.*Kingsroad/s);
+  await pickSeason(1);
+  assert.match(listed(), /North/);
+  assert.ok(calls.includes("/api/v1/series/1399/season/2"), "the brain's id from here on");
+
+  await open("series:tt0000001", "series", "Rare");
+  assert.match(listed(), /One/);
+  await pickSeason(1);
+  assert.match(listed(), /Two/);
+
+  // An anime card without a franchise spine lists the show's seasons.
+  await open("anime:tt0944947", "anime", "Thrones");
+  assert.ok(calls.includes("/api/v1/works/by-media/anime%3Att0944947"));
+  assert.match(listed(), /Winter/);
+
+  // Nothing lists this one: say what would help, and offer to try again.
+  await open("series:tt0000002", "series", "Nobody");
+  assert.equal(node("title-episodes").hidden, false);
+  assert.match(node("episodes-status").textContent, /TMDb key/);
+  assert.equal(node("episodes-retry").hidden, false);
+
+  await open("movie:tt0133093", "movie", "Matrix");
+  assert.equal(api.mergeTitle({ mediaId: "movie:tt0133093" }, { id: "movie:603", kind: "movie" }).mediaId, "movie:603");
+  assert.equal(api.mergeTitle({ mediaId: "anime:5" }, { id: "series:5", kind: "series" }).mediaId, "anime:5");
+  assert.equal(node("title-trailer").hidden, false, "it has a TMDb id now");
+});
+
+test("a just-added or just-verified addon shows its catalogs without reloading the addon list", async () => {
+  let listings = 0;
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, SETUP_READY),
+    // Only the first listing ever answers: the rest has to come from the replies themselves.
+    "GET /api/v1/setup/addons": () => (listings++
+      ? new Promise(() => {})
+      : jsonReply(200, { addons: [{ id: "aio", name: "AIOStreams", status: "unchecked" }] })),
+    "POST /api/v1/setup/addons": () => jsonReply(200, { id: "lists", addon: ADDON_LISTS, persisted: true, validated: true }),
+    "POST /api/v1/setup/addons/validate": () => jsonReply(200, {
+      id: "aio", valid: true, status: "ok", catalogs: [{ key: "movie:new", name: "New", section: "movies", enabled: false }],
+    }),
+  });
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  section.isConnected = true;
+  const boxes = () => findAll(section, (node) => node.type === "checkbox" && node.dataset.action?.startsWith("catalog:")).map((b) => b.dataset.action);
+  assert.deepEqual(plain(boxes()), []);
+  findAll(section, (node) => node.dataset?.action === "verify")[0].dispatch("click");
+  await settle();
+  assert.deepEqual(plain(boxes()), ["catalog:movie:new"]);
+
+  findAll(section, (node) => node.textContent === "Add addon")[0].dispatch("click");
+  findAll(section, (node) => node.id === "addon-url")[0].value = "https://lists.example.com/manifest.json";
+  byClass(section, "secret-form")[0].dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.deepEqual(plain(boxes()), ["catalog:movie:new", "catalog:movie:top", "catalog:series:mdblist:12", "catalog:anime:cours"]);
+  assert.equal(calls.filter((c) => c.method === "POST").length, 2);
+});
+
+test("Browse keeps addon shelves beside the native anime catalog and picks up shelves that warm late", async () => {
+  const shelf = (id, label, section) => ({ id, label, section, group: "list" });
+  const TOP = shelf("addoncat:lists:movie:top", "Top Movies", "movies");
+  const COURS = shelf("addoncat:lists:anime:cours", "Cours", "anime");
+  const legacy = shelf("popular_anime", "Legacy Anime", "anime");
+  const films = shelf("lens:films", "Films", "anime");
+  const gems = shelf("hidden_gems", "Hidden Gems", "movies");
+  let main = { categories: [gems, legacy], addon_catalogs_warming: true };
+  let anime = { categories: [films] };
+  const calls = [];
+  const retries = [];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    globals: {
+      setTimeout(run, ms) {
+        if (ms === 2500) return void retries.push(run);
+        return setTimeout(run, ms);
+      },
+    },
+    fetchImpl: async (url, init = {}) => {
+      const p = String(url);
+      calls.push(p);
+      if (p === "/api/v1/discovery") return main ? jsonReply(200, main) : jsonReply(503, {});
+      if (p === "/api/v1/anime/discovery") return jsonReply(200, anime);
+      if (p === "/api/v1/setup/status") return jsonReply(200, SETUP_READY);
+      if (p === "/api/v1/setup/addons") {
+        return init.method === "POST" ? jsonReply(200, { id: "lists", addon: ADDON_LISTS }) : jsonReply(200, { addons: [ADDON_LISTS] });
+      }
+      return jsonReply(200, { items: [], rails: [], has_more: false });
+    },
+  });
+  const { api } = remote;
+  const count = (path) => calls.filter((p) => p.startsWith(path)).length;
+  const lists = () => {
+    const group = remote.elementById("shelf-groups").children.find((c) => c.textContent === "Lists");
+    if (!group) return null;
+    if (group.getAttribute("aria-checked") !== "true") group.dispatch("click");
+    return plain(remote.elementById("shelf-chips").children.map((c) => c.textContent));
+  };
+
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  assert.deepEqual(lists(), ["Hidden Gems"]);
+  await settle();
+  const feeds = count("/api/v1/feed/");
+  assert.equal(retries.length, 1, "a warming brain is asked again");
+
+  // The manifest is in: the shelf joins the row, and the open grid is left alone.
+  main = { categories: [gems, legacy, TOP, COURS] };
+  retries.shift()();
+  await settle();
+  assert.deepEqual(plain(remote.elementById("shelf-chips").children.map((c) => c.textContent)), ["Hidden Gems", "Top Movies"]);
+  assert.equal(count("/api/v1/feed/"), feeds);
+  assert.equal(count("/api/v1/home"), 1);
+  assert.equal(retries.length, 0, "nothing left to wait for");
+
+  // A native anime catalog replaces the legacy shelves, but never an addon's.
+  api.selectSection("anime");
+  assert.deepEqual(lists(), ["Films", "Cours"]);
+  anime = { categories: [films, COURS] };
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  const box = findAll(section, (node) => node.dataset?.action === "catalog:movie:top")[0];
+  const before = count("/api/v1/discovery");
+  main = { categories: [gems, legacy, COURS] };
+  box.checked = false;
+  box.dispatch("change");
+  await settle();
+  assert.equal(count("/api/v1/discovery"), before + 1, "saving a pick refreshes Browse");
+  assert.deepEqual(lists(), ["Films", "Cours"], "listed once");
+  api.selectSection("movies");
+  assert.deepEqual(lists(), ["Hidden Gems"]);
+
+  // An empty anime catalog means "keep the legacy ones".
+  anime = { categories: [] };
+  api.invalidateBrowseShelves();
+  await settle();
+  api.selectSection("anime");
+  assert.deepEqual(lists(), ["Legacy Anime", "Cours"]);
+
+  // A brain that is briefly away does not blank what is on screen; the next visit asks again.
+  main = null;
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.deepEqual(lists(), ["Legacy Anime", "Cours"]);
+  assert.equal(api.browseView().loaded, false);
+
+  // While on the remote nothing is fetched until Browse opens.
+  main = { categories: [gems, legacy, TOP], addon_catalogs_warming: true };
+  remote.elementById("mode-remote").dispatch("click");
+  const idle = count("/api/v1/discovery");
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.equal(count("/api/v1/discovery"), idle);
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  assert.equal(count("/api/v1/discovery"), idle + 1);
+  for (let i = 0; i < 5 && retries.length; i++) {
+    retries.shift()();
+    await settle();
+  }
+  assert.equal(count("/api/v1/discovery"), idle + 4, "retries are bounded");
+
+  // Every later visit checks again. Nothing new, or no answer: the open grid stays.
+  const revisit = async () => {
+    remote.elementById("mode-remote").dispatch("click");
+    remote.elementById("mode-browse").dispatch("click");
+    await settle();
+  };
+  main = { categories: [gems, legacy, TOP] };
+  await revisit();
+  api.selectSection("movies");
+  assert.deepEqual(lists(), ["Hidden Gems", "Top Movies"]);
+  await settle();
+  const shown = count("/api/v1/feed/");
+  main = null;
+  await revisit();
+  main = { categories: [gems, legacy, TOP] };
+  await revisit();
+  assert.equal(count("/api/v1/feed/"), shown, "an unchanged list does not reload the open shelf");
+  assert.deepEqual(lists(), ["Hidden Gems", "Top Movies"]);
+
+  // An addon that was set up on another screen shows up without reloading the page.
+  const NEW = shelf("addoncat:other:movie:new", "New", "movies");
+  main = { categories: [gems, legacy, TOP, NEW] };
+  await revisit();
+  assert.deepEqual(lists(), ["Hidden Gems", "Top Movies", "New"]);
+  assert.equal(count("/api/v1/feed/"), shown);
+});
+
+test("a Browse check that answers late never undoes a newer list", async () => {
+  const shelf = (id) => ({ id, label: id, group: "list", section: "movies" });
+  let hold = null;
+  let main = { categories: [shelf("trending_movies"), shelf("addoncat:lists:movie:old")] };
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const p = String(url);
+      if (p === "/api/v1/discovery") {
+        const reply = jsonReply(200, main);
+        await hold;
+        return reply;
+      }
+      if (p === "/api/v1/anime/discovery") return jsonReply(200, { categories: [] });
+      return jsonReply(200, { items: [], rails: [], has_more: false });
+    },
+  });
+  const shelves = () => plain(remote.api.browseView().shelves);
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  // The visit reads the old list, then the addon's shelves change.
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  main = { categories: [shelf("trending_movies"), shelf("addoncat:lists:movie:stale")] };
+  remote.elementById("mode-remote").dispatch("click");
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  hold = null;
+  main = { categories: [shelf("trending_movies"), shelf("addoncat:lists:movie:new")] };
+  remote.api.invalidateBrowseShelves();
+  await settle();
+  assert.deepEqual(shelves(), ["trending_movies", "addoncat:lists:movie:new"]);
+  release();
+  await settle();
+  assert.deepEqual(shelves(), ["trending_movies", "addoncat:lists:movie:new"]);
+});
+
 test("AIOManager import previews, scrubs API key, warns on overlap, imports selected, and handles 410 expiry", async () => {
   let addons = [];
   let expireImport = false;
@@ -11251,6 +11919,17 @@ test("AIOManager import previews, scrubs API key, warns on overlap, imports sele
             overlaps_plugin: "torrentio",
           },
           {
+            key: 3,
+            name: "MDBList",
+            origin: "https://mdblist.example.com",
+            has_streams: false,
+            has_subtitles: false,
+            has_catalogs: true,
+            enabled: true,
+            importable: true,
+            default_selected: false,
+          },
+          {
             key: 2,
             name: "LAN Comet",
             origin: "http://192.168.1.50:8000",
@@ -11287,7 +11966,6 @@ test("AIOManager import previews, scrubs API key, warns on overlap, imports sele
     },
   }, { token: "a".repeat(64) });
 
-  api.setMode("browse");
   api.openSetupSheet("setup");
   await settle();
   const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
@@ -11320,7 +11998,9 @@ test("AIOManager import previews, scrubs API key, warns on overlap, imports sele
   assert.match(previewText, /AIOStreams/);
   assert.match(previewText, /Velvet’s scraper plugins are also enabled/);
   assert.match(previewText, /Skipped \(2\)/);
-  assert.match(previewText, /Metadata only \(Velvet uses stream, subtitle, and catalog addons\)/);
+  const [streams, shelves] = byClass(section, "aio-import-row");
+  assert.doesNotMatch(collectText(streams), /shelves/);
+  assert.match(collectText(shelves), /MDBList.*Adds shelves to Browse only\. Unselected by default\./);
   assert.match(previewText, /--allow-private-network/);
 
   // 3. 410 expired preview returns to form without hiding Stream Sources.
@@ -11342,7 +12022,6 @@ test("AIOManager import previews, scrubs API key, warns on overlap, imports sele
   assert.deepEqual(importCall.body.keys, [1]);
   assert.match(collectText(section), /1 addon imported/);
   assert.equal(addons.length, 1);
-  assert.equal(calls.filter((c) => c.url === "/api/v1/discovery").length, 2, "an import reloads the shelves");
 });
 
 test("Library-only browse auto-lands on Library, preserves A-Z sort across tabs, and hides duplicate library chips in Lists", async () => {
@@ -12147,305 +12826,4 @@ test("an Up Next episode opens with its Play label already fitted, before any de
   remote.api.openTitle(remote.api.titleFromItem(GOT), { season: 1, episode: 2 });
   assert.equal(label.textContent, "Play on TV · S1 E2");
   assert.match(node("title-play").getAttribute("aria-label"), /^Play on Living Room · S01 · E02/);
-});
-
-test("Setup addon cards render server catalog choices and save toggles", async () => {
-  const addons = [
-    {
-      id: "indiastreams", name: "IndiaStreams", status: "ok",
-      catalogs: [
-        { key: "movie:popular", name: "Popular Indian Movies", section: "movies", enabled: true, url: "https://private.invalid/secret" },
-        { key: "series:popular", name: "Popular Indian Series", section: "tv", enabled: false },
-        null,
-        { name: "Missing key", section: "movies", enabled: true },
-      ],
-    },
-    {
-      id: "anime-kitsu", name: "Anime Kitsu", status: "ok",
-      catalogs: [{ key: "anime:top", name: "Top Anime", section: "anime", enabled: true }],
-    },
-    { id: "subtitles", name: "OpenSubtitles", status: "ok" },
-    {
-      id: "managed", name: "Managed catalog", status: "ok", managed_on_host: true,
-      catalogs: [{ key: "movie:managed", name: "", section: "movies", enabled: false }],
-    },
-  ];
-  const { api, remote, calls } = sourcesRemote({
-    "GET /api/v1/setup/status": () => jsonReply(200, {
-      needs_setup: false, setup_token_required: false, setup_unlocked: true,
-      playback_addon_configured: true, slots: [],
-    }),
-    "GET /api/v1/setup/addons": () => jsonReply(200, { builtin_scrapers: true, max_addons: 16, addons }),
-    "POST /api/v1/setup/addons": (body) => {
-      const addon = addons.find((a) => a.id === body.id);
-      for (const c of addon.catalogs) {
-        if (c && typeof c.key === "string") c.enabled = body.catalogs.includes(c.key);
-      }
-      return jsonReply(200, { addon, persisted: true });
-    },
-  }, { token: "a".repeat(64) });
-
-  api.openSetupSheet("setup");
-  await settle();
-  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
-  section.isConnected = true;
-  const groups = () => byClass(section, "addon-catalogs");
-  const box = (key) => byAction(section, "catalog:" + key);
-  const state = () => findAll(section, (n) => String(n.dataset?.action || "").startsWith("catalog:"))
-    .map((n) => [n.dataset.action, n.checked, n.disabled]);
-  const toggle = async (key) => {
-    const input = box(key);
-    assert.ok(input, "missing catalog checkbox " + key);
-    input.checked = !input.checked;
-    input.dispatch("change");
-    await settle();
-  };
-  const posts = () => calls.filter((c) => c.method === "POST" && c.url === "/api/v1/setup/addons").map((c) => plain(c.body));
-
-  assert.equal(groups().length, 3);
-  assert.deepEqual(state(), [
-    ["catalog:movie:popular", true, false],
-    ["catalog:series:popular", false, false],
-    ["catalog:anime:top", true, false],
-    ["catalog:movie:managed", false, true],
-  ]);
-  assert.match(domStrings(groups()[0]), /Catalogs on Lists/);
-  assert.match(domStrings(groups()[0]), /Popular Indian Movies/);
-  assert.match(domStrings(groups()[0]), /TV/);
-  assert.match(domStrings(groups()[1]), /Anime/);
-  assert.doesNotMatch(domStrings(section), /private\.invalid|Missing key/);
-
-  await toggle("series:popular");
-  await toggle("anime:top");
-  assert.deepEqual(posts(), [
-    { id: "indiastreams", catalogs: ["movie:popular", "series:popular"], validate: false },
-    { id: "anime-kitsu", catalogs: [], validate: false },
-  ]);
-  assert.equal(box("series:popular").checked, true);
-  assert.equal(box("anime:top").checked, false);
-
-  await toggle("anime:top");
-  assert.deepEqual(posts().at(-1), { id: "anime-kitsu", catalogs: ["anime:top"], validate: false });
-  assert.equal(box("anime:top").checked, true);
-});
-
-test("Browse keeps addon anime shelves after the native ones and picks up shelves warmed later", async () => {
-  const shelf = (id, section) => ({ id, label: id, group: "list", section });
-  const native = shelf("anime_season", "anime");
-  const addonAnime = shelf("addoncat:lists:anime:top", "anime");
-  let main = [shelf("trending_movies", "movies"), shelf("anime_legacy", "anime"), addonAnime];
-  let anime = [native];
-  let offline = false;
-  let feeds = 0;
-  const remote = loadRemoteHelpers({
-    fetchImpl: async (url) => {
-      const { pathname } = new URL(url, "http://127.0.0.1:7420");
-      if (offline) throw new TypeError("offline");
-      if (pathname === "/api/v1/discovery") return jsonReply(200, { categories: main });
-      if (pathname === "/api/v1/anime/discovery") return anime ? jsonReply(200, { categories: anime }) : jsonReply(404, {});
-      if (pathname.startsWith("/api/v1/feed/")) {
-        feeds += 1;
-        return jsonReply(200, { items: [], has_more: false });
-      }
-      return jsonReply(404, {});
-    },
-  });
-  const { api } = remote;
-  const revisit = async () => {
-    api.setMode("remote");
-    api.setMode("browse");
-    await settle(20);
-  };
-  const animeShelves = () => [...api.browseView().shelves].filter((id) => /anime/.test(id));
-
-  api.setMode("browse");
-  await settle(20);
-  assert.deepEqual(animeShelves(), ["anime_season", "addoncat:lists:anime:top"]);
-
-  // The Brain's own anime catalog lists the shelf too: still one entry.
-  anime = [native, addonAnime];
-  api.invalidateBrowseShelves();
-  await settle(20);
-  assert.deepEqual(animeShelves(), ["anime_season", "addoncat:lists:anime:top"]);
-
-  // Nothing new, or no answer, on the next visit: the shelves stay as they are.
-  const loaded = feeds;
-  await revisit();
-  offline = true;
-  await revisit();
-  offline = false;
-  assert.equal(feeds, loaded, "an unchanged catalog must not reload the open shelf");
-  assert.deepEqual(animeShelves(), ["anime_season", "addoncat:lists:anime:top"]);
-
-  // A catalog the Brain read after the first load shows up without a page reload.
-  main = [...main, shelf("addoncat:lists:movie:popular", "movies")];
-  await revisit();
-  assert.ok([...api.browseView().shelves].includes("addoncat:lists:movie:popular"));
-
-  // No anime discovery at all: the main catalog's anime shelves stand in.
-  anime = null;
-  api.invalidateBrowseShelves();
-  await settle(20);
-  assert.deepEqual(animeShelves(), ["anime_legacy", "addoncat:lists:anime:top"]);
-});
-
-test("Browse asks once more for shelves the Brain was still reading", async () => {
-  const clock = watchClock();
-  const shelf = (id) => ({ id, label: id, group: "list", section: "movies" });
-  const late = shelf("addoncat:lists:movie:popular");
-  let main = [shelf("trending_movies")];
-  let asked = 0;
-  const { api, elementById } = loadRemoteHelpers({
-    globals: clock.globals,
-    fetchImpl: async (url) => {
-      const { pathname } = new URL(url, "http://127.0.0.1:7420");
-      if (pathname === "/api/v1/discovery") {
-        asked += 1;
-        return jsonReply(200, { categories: main });
-      }
-      if (pathname === "/api/v1/anime/discovery") return jsonReply(200, { categories: [] });
-      if (url.includes("page=2")) return new Promise(() => {});
-      if (pathname.startsWith("/api/v1/feed/")) return jsonReply(200, { items: [], has_more: true });
-      return jsonReply(404, {});
-    },
-  });
-  const shelves = () => [...api.browseView().shelves];
-
-  api.setMode("browse");
-  await settle(20);
-  assert.ok(!shelves().includes(late.id));
-  main = [...main, late];
-  await clock.advance(8000);
-  await settle(20);
-  assert.ok(shelves().includes(late.id), "no visit or reload needed");
-  await clock.advance(60000);
-  assert.equal(asked, 2, "it asks once more, not forever");
-
-  // Someone loading more titles keeps their place.
-  api.invalidateBrowseShelves();
-  await settle(20);
-  elementById("browse-more").dispatch("click");
-  await clock.advance(60000);
-  assert.equal(asked, 3);
-
-  // Nobody is looking at Browse when the time comes: the next visit asks instead.
-  api.invalidateBrowseShelves();
-  await settle(20);
-  api.setMode("remote");
-  await clock.advance(60000);
-  assert.equal(asked, 4);
-});
-
-for (const next of ["load", "recheck"]) {
-  test(`a Browse recheck that answers late never undoes a newer ${next}`, async () => {
-    const shelf = (id) => ({ id, label: id, group: "list", section: "movies" });
-    let hold = null;
-    let main = [shelf("trending_movies"), shelf("addoncat:lists:movie:old")];
-    const { api } = loadRemoteHelpers({
-      fetchImpl: async (url) => {
-        const { pathname } = new URL(url, "http://127.0.0.1:7420");
-        if (pathname === "/api/v1/discovery") {
-          const reply = jsonReply(200, { categories: main });
-          await hold;
-          return reply;
-        }
-        if (pathname === "/api/v1/anime/discovery") return jsonReply(200, { categories: [] });
-        if (pathname.startsWith("/api/v1/feed/")) return jsonReply(200, { items: [], has_more: false });
-        return jsonReply(404, {});
-      },
-    });
-    api.setMode("browse");
-    await settle(20);
-
-    // The recheck reads the old answer, then the addon's shelves change.
-    const revisit = () => {
-      api.setMode("remote");
-      api.setMode("browse");
-    };
-    let release;
-    hold = new Promise((resolve) => { release = resolve; });
-    main = [...main, shelf("addoncat:lists:movie:stale")];
-    revisit();
-    await settle(5);
-    hold = null;
-    main = [shelf("trending_movies"), shelf("addoncat:lists:movie:new")];
-    if (next === "load") api.invalidateBrowseShelves();
-    else revisit();
-    await settle(20);
-    release();
-    await settle(20);
-    assert.deepEqual([...api.browseView().shelves], ["trending_movies", "addoncat:lists:movie:new"]);
-  });
-}
-
-test("addon changes reload Browse, a check reveals catalogs, and a locked save opens the setup gate", async () => {
-  const catalogs = [{ key: "movie:popular", name: "Popular Movies", section: "movies", enabled: true }];
-  const lists = { id: "lists", name: "Lists", status: "unchecked" };
-  let addons = [lists, { id: "old", name: "Old", status: "ok" }];
-  let locked = false;
-  const { api, remote, calls } = sourcesRemote({
-    "GET /api/v1/setup/status": () => jsonReply(200, {
-      needs_setup: false, setup_token_required: locked, setup_unlocked: !locked,
-      playback_addon_configured: true, slots: [],
-    }),
-    "GET /api/v1/setup/addons": () => jsonReply(200, { builtin_scrapers: true, max_addons: 16, addons }),
-    "POST /api/v1/setup/addons": (body) => {
-      if (locked) return jsonReply(401, { code: "SETUP_TOKEN_REQUIRED", error: "locked" });
-      if (body.url) {
-        const added = { id: "new", name: "New", status: "ok" };
-        addons = [...addons, added];
-        return jsonReply(200, { id: added.id, addon: added, removed: false, persisted: true });
-      }
-      if (body.clear) {
-        addons = [lists];
-        return jsonReply(200, { id: body.id, addon: null, removed: true, persisted: true });
-      }
-      lists.catalogs = lists.catalogs.map((c) => ({ ...c, enabled: body.catalogs.includes(c.key) }));
-      return jsonReply(200, { addon: lists, persisted: true });
-    },
-    "POST /api/v1/setup/addons/validate": () => {
-      lists.catalogs = catalogs;
-      return jsonReply(200, { valid: true, status: "ok" });
-    },
-    "GET /api/v1/discovery": () => jsonReply(200, { categories: [{ id: "trending_movies", label: "Trending", group: "trending", section: "movies" }] }),
-    "GET /api/v1/anime/discovery": () => jsonReply(200, { categories: [] }),
-  }, { token: "a".repeat(64) });
-  const discoveries = () => calls.filter((c) => c.url === "/api/v1/discovery").length;
-
-  api.setMode("browse");
-  await settle(20);
-  assert.equal(discoveries(), 1);
-  api.openSetupSheet("setup");
-  await settle();
-  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
-  section.isConnected = true;
-  const box = () => byAction(section, "catalog:movie:popular");
-  assert.ok(!box(), "an addon that was never read has no catalogs to offer yet");
-
-  byAction(section, "verify").dispatch("click");
-  await settle(20);
-  assert.equal(box()?.checked, true);
-
-  box().checked = false;
-  box().dispatch("change");
-  await settle(20);
-  assert.equal(discoveries(), 2, "a saved choice reloads the shelves");
-
-  byAction(byClass(section, "addon-card")[1], "remove").dispatch("click");
-  findAll(section, (node) => node.textContent === "Confirm remove")[0].dispatch("click");
-  await settle(20);
-  assert.equal(discoveries(), 3, "a removed addon reloads the shelves");
-
-  findAll(section, (node) => node.id === "addon-url")[0].value = "https://example.invalid/manifest.json";
-  byClass(section, "secret-form")[0].dispatch("submit", { preventDefault() {} });
-  await settle(20);
-  assert.equal(discoveries(), 4, "a new addon reloads the shelves");
-
-  locked = true;
-  box().checked = true;
-  box().dispatch("change");
-  await settle(20);
-  assert.equal(discoveries(), 4);
-  assert.equal(remote.elementById("setup-token-gate").hidden, false);
-  assert.doesNotMatch(domStrings(section), /save the catalog choices/);
 });

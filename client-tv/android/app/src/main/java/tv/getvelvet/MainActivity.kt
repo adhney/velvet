@@ -270,6 +270,9 @@ class MainActivity :
     private var animeDiscoveryPending = false
     /** True when `connect()` cancelled an in-flight/retrying anime discovery merge for [baseDiscoveryRaw]. */
     private var animeDiscoveryInterrupted = false
+    /** Re-reads left for this catalog while an addon's manifest is still loading in the Brain. */
+    private var addonWarmRetriesLeft = 0
+    private val addonWarmRetry = Runnable { loadDiscovery(warmRetry = true) }
 
     // Stage 4B opt-in Wrestling section. Off: the engine sees the exact Brain catalog and this TV
     // never requests `/api/v1/wrestling/discovery`.
@@ -1723,6 +1726,7 @@ class MainActivity :
     private fun interruptPendingDiscovery() {
         discoveryCheckGeneration++
         catalogDiscoveryGeneration++
+        cancelAddonWarmRetry()
         if (animeDiscoveryPending) {
             animeDiscoveryPending = false
             animeDiscoveryInterrupted = true
@@ -1781,12 +1785,33 @@ class MainActivity :
         if (brainSource == BrainSource.DEFAULT) startBrainDiscovery()
     }
 
-    private fun loadDiscovery() {
+    private fun cancelAddonWarmRetry() {
+        main.removeCallbacks(addonWarmRetry)
+        addonWarmRetriesLeft = 0
+    }
+
+    /**
+     * On a cold start the Brain answers without the shelves of addons it has not read yet and says
+     * so. Ask again a few times; whatever ends this viewer's session ends the retries too.
+     */
+    private fun retryWhileAddonsWarm(warming: Boolean) {
+        main.removeCallbacks(addonWarmRetry)
+        if (!warming || !started || addonWarmRetriesLeft <= 0) return
+        addonWarmRetriesLeft--
+        main.postDelayed(addonWarmRetry, ADDON_WARM_RETRY_MS)
+    }
+
+    private fun loadDiscovery(warmRetry: Boolean = false) {
+        if (!warmRetry) {
+            main.removeCallbacks(addonWarmRetry)
+            addonWarmRetriesLeft = ADDON_WARM_RETRIES
+        }
         val checkGen = ++discoveryCheckGeneration
         brain.fetchDiscovery { result ->
             if (checkGen != discoveryCheckGeneration) return@fetchDiscovery
             result.onSuccess { (raw, catalog) ->
                 if (catalog.optJSONArray("categories") == null) return@onSuccess
+                retryWhileAddonsWarm(catalog.optBoolean("addon_catalogs_warming"))
                 // A reconnect re-checks the catalog (TMDb may have been added or removed, which
                 // decides the Studios / Networks tabs) but leaves an unchanged one alone, so the
                 // promoted tabs never flicker and any in-flight/retrying Anime discovery merge
@@ -1805,11 +1830,22 @@ class MainActivity :
                 baseDiscoveryRaw = raw
                 animeDiscoveryPending = false
                 animeDiscoveryInterrupted = false
-                publishDiscovery(raw)
+                // The viewer may be browsing the merged Anime tabs by now: a retry replaces them
+                // in one step, never with the base catalog in between.
+                val replaceAtOnce = warmRetry && lastDiscoveryJson != null
+                if (!replaceAtOnce) publishDiscovery(raw)
                 // Additive anime-native discovery catalog: merges This Season, real Genres,
                 // Studios, and Films when the Brain exposes `/api/v1/anime/discovery`.
-                fetchAndMergeAnimeDiscovery(gen, catalog, allowRetry = true)
-            }.onFailure { Log.w(TAG, "Discovery unavailable: ${it.message}") }
+                fetchAndMergeAnimeDiscovery(
+                    gen,
+                    catalog,
+                    allowRetry = true,
+                    unmerged = raw.takeIf { replaceAtOnce },
+                )
+            }.onFailure {
+                Log.w(TAG, "Discovery unavailable: ${it.message}")
+                if (warmRetry) retryWhileAddonsWarm(true)
+            }
         }
     }
 
@@ -1817,12 +1853,16 @@ class MainActivity :
         gen: Int,
         catalog: JSONObject,
         allowRetry: Boolean,
+        /** The base catalog when it is not published yet: what to show if there is nothing to merge. */
+        unmerged: String? = null,
     ) {
         animeDiscoveryPending = true
         brain.fetchAnimeDiscovery { animeResult ->
             if (isDestroyed || gen != catalogDiscoveryGeneration) return@fetchAnimeDiscovery
             animeResult.onSuccess { animeCatalog ->
+                if (animeCatalog.optBoolean("addon_catalogs_warming")) retryWhileAddonsWarm(true)
                 val animeCats = animeCatalog.optJSONArray("categories")
+                if (animeCats == null || animeCats.length() == 0) unmerged?.let(::publishDiscovery)
                 if (animeCats == null) {
                     animeDiscoveryPending = false
                     return@onSuccess
@@ -1848,6 +1888,7 @@ class MainActivity :
                 publishDiscovery(AnimeDiscovery.mergeDiscovery(catalog, animeCats).toString())
             }.onFailure {
                 animeDiscoveryPending = false
+                unmerged?.let(::publishDiscovery)
             }
         }
     }
@@ -2153,6 +2194,7 @@ class MainActivity :
 
     private fun onBrainUnreachable() {
         brainReachable = false
+        cancelAddonWarmRetry() // onBrainVerified() loads discovery again
         brainFailed = true
         if (!started || !brainSource.mayDiscover) return
         heldBrain?.let { held ->
@@ -2575,6 +2617,8 @@ class MainActivity :
             is EngineCommand.LoadFeed -> loadFeed(command)
             is EngineCommand.LoadSeries -> loadSeries(command)
             is EngineCommand.LoadSeason -> loadSeason(command)
+            is EngineCommand.LoadImdbSeries -> loadImdbSeries(command)
+            is EngineCommand.LoadImdbSeason -> loadImdbSeason(command)
             is EngineCommand.LoadWork -> loadWork(command)
             is EngineCommand.LoadWorkSeason -> loadWorkSeason(command)
             EngineCommand.PlaybackToggle -> toggleOrReclaim()
@@ -3812,6 +3856,73 @@ class MainActivity :
         }
     }
 
+    /**
+     * A show an addon lists by IMDb id only. The engine carries on under the TMDb id the Brain
+     * answers with, so everything after this load is [loadSeason] and the usual play path. Without
+     * TMDb the answer keeps the IMDb id, and so does the screen.
+     */
+    private fun loadImdbSeries(command: EngineCommand.LoadImdbSeries) {
+        if (shownSeries?.mediaId != command.mediaId) detailNavGeneration++
+        val generation = ++seriesGeneration
+        seasonGeneration++
+        shownSeries = ShownSeries(0L, command.mediaId, null)
+        fun tmdbIdOf(json: JSONObject) =
+            json.optJSONObject("item")?.optJSONObject("ids")?.longOrNull("tmdb")?.takeIf { it > 0L }
+        cachedFetch(
+            key = "series:${command.imdbId}",
+            fetch = { brain.fetchSeries(command.imdbId, onResult = it) },
+            titles = { payload ->
+                tmdbIdOf(payload.json)?.let { showTitles(it, payload.json) }
+                    ?: setOf(MediaIds.normalize(command.mediaId)).takeIf { payload.json.has("item") }
+            },
+            artPlanForHit = ArtworkPlan::forSeries,
+            isCurrent = { generation == seriesGeneration },
+        ) { result ->
+            if (generation != seriesGeneration) return@cachedFetch
+            result.onSuccess { payload ->
+                val tmdbId = tmdbIdOf(payload.json)
+                val item = payload.json.optJSONObject("item")
+                if (tmdbId != null) {
+                    indexSeries(tmdbId, command.mediaId, payload.json)
+                } else {
+                    item?.let(::indexBrowsed)
+                }
+                shownSeries = ShownSeries(
+                    tmdbId ?: 0L,
+                    item?.str("id") ?: command.mediaId,
+                    payload.json.intOrNull("active_season"),
+                )
+                engine?.setSeriesJson(payload.raw)
+                if (engine != null) artwork.prefetchNext(payload.artPlan)
+            }.onFailure {
+                engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
+                showNotice(
+                    contentBlockedNotice(it)
+                        ?: if (brain.isNotFound(it)) {
+                            "No episode list for this show. A TMDb key in Setup can add it."
+                        } else {
+                            "Could not load episodes: ${it.message}"
+                        },
+                )
+            }
+        }
+    }
+
+    private fun loadImdbSeason(command: EngineCommand.LoadImdbSeason) {
+        val generation = ++seasonGeneration
+        shownSeries = shownSeries?.copy(season = command.season)
+        brain.fetchSeason(command.imdbId, command.season) { result ->
+            if (generation != seasonGeneration) return@fetchSeason
+            result.onSuccess { payload ->
+                engine?.setSeriesJson(payload.raw)
+                if (engine != null) artwork.prefetchNext(payload.artPlan)
+            }.onFailure {
+                engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
+                showNotice(contentBlockedNotice(it) ?: "Could not load season ${command.season}: ${it.message}")
+            }
+        }
+    }
+
     private fun rememberWorkSpine(mediaId: String, adapted: JSONObject) {
         workDetailCache[mediaId] = adapted
         val activeSeason = adapted.intOrNull("active_season")
@@ -4018,6 +4129,10 @@ class MainActivity :
                     loadSeries(EngineCommand.LoadSeries(fallback, command.mediaId))
                     return@cachedFetch
                 }
+                if (command.fallbackImdbId != null && brain.isNotFound(it)) {
+                    loadImdbSeries(EngineCommand.LoadImdbSeries(command.fallbackImdbId, command.mediaId))
+                    return@cachedFetch
+                }
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
                 // Viewer copy stays plain (no HTTP codes or paths); the cause goes to the log.
                 Log.w(TAG, "work detail ${command.mediaId} failed", it)
@@ -4076,6 +4191,11 @@ class MainActivity :
             refreshShownWorkSeries(played.mediaId, played.effectiveWireWorkId)
             return
         }
+        val imdbId = MediaIds.imdbShow(played.mediaId)
+        if (imdbId != null && shown != null && shown.tmdbId == 0L && shown.mediaId == played.mediaId) {
+            refreshShown(imdbId, shown)
+            return
+        }
         refreshShownSeriesIfMatching(played.kind, EpisodeProgress.tmdbIdOf(played))
     }
 
@@ -4116,27 +4236,33 @@ class MainActivity :
     private fun refreshShownSeriesIfMatching(kind: String, tmdbId: Long?) {
         val shown = shownSeries ?: return
         if (kind == "movie" || tmdbId == null || tmdbId != shown.tmdbId) return
+        refreshShown(tmdbId.toString(), shown)
+    }
+
+    /** [showId] is how the Brain is asked for [shown]: its TMDb id, or else its IMDb id. */
+    private fun refreshShown(showId: String, shown: ShownSeries) {
         val refresh = ++seriesRefreshGeneration
         val series = seriesGeneration
         val season = seasonGeneration
         fun isCurrent() = refresh == seriesRefreshGeneration && series == seriesGeneration &&
             season == seasonGeneration && shownSeries?.tmdbId == shown.tmdbId
+        val tmdbId = shown.tmdbId.takeIf { it > 0L }
 
-        brain.fetchSeries(shown.tmdbId) { result ->
+        brain.fetchSeries(showId) { result ->
             if (!isCurrent()) return@fetchSeries
             val payload = result.getOrNull() ?: return@fetchSeries
             val detail = payload.json
-            indexSeries(shown.tmdbId, shown.mediaId, detail)
+            if (tmdbId != null) indexSeries(tmdbId, shown.mediaId, detail)
             val onScreen = shownSeries?.season
             if (onScreen == null || onScreen == detail.intOrNull("active_season")) {
                 engine?.setSeriesJson(payload.raw)
                 return@fetchSeries
             }
             // The brain's idea of the active season must not move the viewer off theirs.
-            brain.fetchSeason(shown.tmdbId, onScreen) { seasonResult ->
+            brain.fetchSeason(showId, onScreen) { seasonResult ->
                 if (!isCurrent()) return@fetchSeason
                 val response = seasonResult.getOrNull()?.json ?: return@fetchSeason
-                episodeProgress.rememberAll(shown.tmdbId, response.optJSONArray("episodes"))
+                if (tmdbId != null) episodeProgress.rememberAll(tmdbId, response.optJSONArray("episodes"))
                 engine?.setSeriesJson(EnginePayloads.detailShowingSeason(detail, onScreen, response))
             }
         }
@@ -5842,6 +5968,7 @@ class MainActivity :
         pushPlaybackQueueJson(queue)
 
         if (tmdbId <= 0L) {
+            MediaIds.imdbShow(queue.seriesId)?.let { fillImdbQueue(queue, it, gen) }
             if (queue.seriesId.startsWith("al:") || queue.seriesId.startsWith("work:")) {
                 fun maybePreloadNextWorkSeason() {
                     val preloadSeason = queue.nextSeasonToPreload(todayProvider()) ?: return
@@ -5914,6 +6041,33 @@ class MainActivity :
         }
     }
 
+    /** Episodes for a show that has no TMDb id: its season list, then the season that is playing. */
+    private fun fillImdbQueue(queue: PlaybackSeriesQueue, imdbId: String, generation: Int) {
+        brain.fetchSeries(imdbId) { result ->
+            val detail = result.getOrNull()?.json
+            if (generation != playbackQueueGeneration || playbackQueue !== queue || detail == null) {
+                return@fetchSeries
+            }
+            queue.mergeSeries(detail)
+            pushPlaybackQueueJson(queue)
+            sendDeviceStateIfActive()
+            val season = queue.currentSeason
+            if (queue.episodesFor(season).isEmpty()) fetchImdbQueueSeason(queue, imdbId, season, generation)
+        }
+    }
+
+    private fun fetchImdbQueueSeason(queue: PlaybackSeriesQueue, imdbId: String, season: Int, generation: Int) {
+        brain.fetchSeason(imdbId, season) { result ->
+            val episodes = result.getOrNull()?.json
+            if (generation != playbackQueueGeneration || playbackQueue !== queue || episodes == null) {
+                return@fetchSeason
+            }
+            queue.mergeSeason(season, episodes, selectLoadedSeason = true)
+            pushPlaybackQueueJson(queue)
+            sendDeviceStateIfActive()
+        }
+    }
+
     private fun fetchQueueSeason(
         queue: PlaybackSeriesQueue,
         tmdbId: Long,
@@ -5980,6 +6134,11 @@ class MainActivity :
             pushPlaybackQueueJson(queue)
             requestQueueOverlayArt(queue)
             sendDeviceStateIfActive()
+            return
+        }
+        val imdbId = MediaIds.imdbShow(command.mediaId)
+        if (tmdbId == null && imdbId != null) {
+            fetchImdbQueueSeason(queue, imdbId, command.season, playbackQueueGeneration)
             return
         }
         if (tmdbId == null) {
@@ -7930,6 +8089,10 @@ class MainActivity :
         private const val RESCAN_MIN_MS = 15_000L
         private const val RESCAN_MAX_MS = 120_000L
         private const val PREPARE_PLAY_TTL_MS = 90_000L
+
+        /** How often discovery is read again while an addon's catalogs are still loading. */
+        private const val ADDON_WARM_RETRIES = 3
+        private const val ADDON_WARM_RETRY_MS = 2_500L
         private const val FOCUS_PREFETCH_COOLDOWN_MS = 30_000L
         private const val FOCUS_PREFETCH_COOLDOWN_MAX_ENTRIES = 64
         private const val BOOKMARK_PROTECT_SECS = 120.0

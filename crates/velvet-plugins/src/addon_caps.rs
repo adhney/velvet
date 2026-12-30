@@ -118,7 +118,8 @@ impl ResourceCaps {
     }
 }
 
-/// One Stremio catalog shelf from the manifest `catalogs` array.
+/// One Stremio catalog shelf from the manifest `catalogs` array. Catalogs that
+/// require a parameter (search text, a genre) are never kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogDescriptor {
     pub type_: String,
@@ -451,27 +452,26 @@ pub const MAX_ADDON_CATALOG_SELECTION: usize = MAX_CATALOGS;
 /// Longest catalog type / id / name token.
 const MAX_CATALOG_TOKEN_BYTES: usize = 64;
 
-/// Catalog types and ids become URL path segments, so `.` and `..` are refused.
-fn is_dot_segment(token: &str) -> bool {
-    matches!(token, "." | "..")
+/// A catalog type or id is one path segment of a request to the addon, so
+/// besides the byte allowlist (no `/`, `\` or `%`), the dot-segments `.` and
+/// `..` are refused: they would address the parent path.
+fn valid_catalog_segment(token: &str, extra: &[u8]) -> bool {
+    (1..=MAX_CATALOG_TOKEN_BYTES).contains(&token.len())
+        && token != "."
+        && token != ".."
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') || extra.contains(&b)
+        })
 }
 
-pub(crate) fn valid_catalog_token(token: &str) -> bool {
-    (1..=MAX_CATALOG_TOKEN_BYTES).contains(&token.len())
-        && !is_dot_segment(token)
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+pub(crate) fn valid_catalog_type(token: &str) -> bool {
+    valid_catalog_segment(token, b"")
 }
 
 /// Catalog ids may also contain ':' (MDBList, Trakt and AIOMetadata lists use
 /// ids such as 'mdblist:12345').
 pub(crate) fn valid_catalog_id(token: &str) -> bool {
-    (1..=MAX_CATALOG_TOKEN_BYTES).contains(&token.len())
-        && !is_dot_segment(token)
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    valid_catalog_segment(token, b":")
 }
 
 /// `catalogs`: bounded list of shelf descriptors (empty / wrong type → empty).
@@ -544,23 +544,17 @@ impl<'de> Deserialize<'de> for MaybeCatalog {
                 let mut type_ = None;
                 let mut id = None;
                 let mut name = None;
-                let mut supports_skip = false;
-                let mut needs_input = false;
+                let mut extras = Extras::default();
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "type" => type_ = map.next_value::<LenientStr>()?.0,
                         "id" => id = map.next_value::<LenientStr>()?.0,
                         "name" => name = map.next_value::<LenientStr>()?.0,
-                        "extra" => {
-                            let extras = map.next_value::<WireExtraList>()?.0;
-                            supports_skip |= extras.skip;
-                            needs_input |= extras.needs_input;
-                        }
-                        "extraSupported" => {
-                            supports_skip |= map.next_value::<WireExtraNames>()?.0.skip;
+                        "extra" | "extraSupported" => {
+                            extras |= map.next_value::<WireExtras>()?.0;
                         }
                         "extraRequired" => {
-                            needs_input |= map.next_value::<WireExtraNames>()?.0.needs_input;
+                            extras.required |= map.next_value::<WireExtras>()?.0.named;
                         }
                         _ => {
                             map.next_value::<IgnoredAny>()?;
@@ -570,8 +564,9 @@ impl<'de> Deserialize<'de> for MaybeCatalog {
                 let (Some(type_), Some(id)) = (type_, id) else {
                     return Ok(None);
                 };
-                // A catalog that needs input, such as a search text, can't fill a shelf.
-                if needs_input || !valid_catalog_token(&type_) || !valid_catalog_id(&id) {
+                // Velvet has no way to send a search text or a genre yet, so
+                // a catalog that insists on one would only ever fail.
+                if extras.required || !valid_catalog_type(&type_) || !valid_catalog_id(&id) {
                     return Ok(None);
                 }
                 let name = name
@@ -582,7 +577,7 @@ impl<'de> Deserialize<'de> for MaybeCatalog {
                     type_,
                     id,
                     name,
-                    supports_skip,
+                    supports_skip: extras.skip,
                 }))
             }
         }
@@ -590,143 +585,114 @@ impl<'de> Deserialize<'de> for MaybeCatalog {
     }
 }
 
-/// The request parameters a catalog declares, as far as shelves care.
-#[derive(Default)]
-struct WireExtras {
-    /// `skip` is supported, so the catalog can be paged.
+/// What a catalog's `extra` / `extraSupported` / `extraRequired` say.
+#[derive(Debug, Clone, Copy, Default)]
+struct Extras {
+    /// Anything is listed at all.
+    named: bool,
+    /// `skip` is listed: the catalog paginates.
     skip: bool,
-    /// Something other than `skip` is required, such as a search text.
-    needs_input: bool,
+    /// Some parameter must be sent, so the catalog cannot simply be browsed.
+    required: bool,
 }
 
-/// `extra: [{name:"skip",isRequired:false}, ...]`.
-struct WireExtraList(WireExtras);
-
-impl<'de> Deserialize<'de> for WireExtraList {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = WireExtras;
-            lenient_visitor!(WireExtras);
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(WireExtras::default())
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(WireExtras::default())
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(WireExtras::default())
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(WireExtras::default())
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                drain_map(map).map(|_| WireExtras::default())
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = WireExtras::default();
-                while let Some(WireExtraEntry(extra)) = seq.next_element()? {
-                    out.skip |= extra.skip;
-                    out.needs_input |= extra.needs_input;
-                }
-                Ok(out)
-            }
-        }
-        d.deserialize_any(V).map(WireExtraList)
+impl std::ops::BitOrAssign for Extras {
+    fn bitor_assign(&mut self, other: Self) {
+        self.named |= other.named;
+        self.skip |= other.skip;
+        self.required |= other.required;
     }
 }
 
-struct WireExtraEntry(WireExtras);
+/// One of those lists. `extra` holds `{name, isRequired}` objects, the legacy
+/// lists plain names; an element of either form is accepted in all three.
+struct WireExtras(Extras);
 
-impl<'de> Deserialize<'de> for WireExtraEntry {
+impl<'de> Deserialize<'de> for WireExtras {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = WireExtras;
-            lenient_visitor!(WireExtras);
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(WireExtras::default())
+            type Value = Extras;
+            lenient_visitor!(Extras);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Extras, E> {
+                Ok(Extras::default())
             }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(WireExtras::default())
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Extras, E> {
+                Ok(Extras::default())
             }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(WireExtras::default())
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Extras, E> {
+                Ok(Extras::default())
             }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(WireExtras {
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Extras, E> {
+                Ok(Extras::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Extras, A::Error> {
+                drain_map(map).map(|_| Extras::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Extras, A::Error> {
+                let mut all = Extras::default();
+                while let Some(WireExtra(extra)) = seq.next_element()? {
+                    all |= extra;
+                }
+                Ok(all)
+            }
+        }
+        d.deserialize_any(V).map(WireExtras)
+    }
+}
+
+struct WireExtra(Extras);
+
+impl<'de> Deserialize<'de> for WireExtra {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Extras;
+            lenient_visitor!(Extras);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Extras, E> {
+                Ok(Extras::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Extras, E> {
+                Ok(Extras::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Extras, E> {
+                Ok(Extras::default())
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Extras, E> {
+                Ok(Extras {
+                    named: !v.is_empty(),
                     skip: v == "skip",
-                    needs_input: false,
+                    required: false,
                 })
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-                drain_seq(seq).map(|_| WireExtras::default())
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Extras, A::Error> {
+                drain_seq(seq).map(|_| Extras::default())
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut name = None;
-                let mut required = false;
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Extras, A::Error> {
+                let mut extra = Extras::default();
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
-                        "name" => name = map.next_value::<LenientStr>()?.0,
-                        "isRequired" => required = map.next_value::<LenientFlag>()?.0,
+                        "name" => {
+                            let name = map.next_value::<LenientStr>()?.0;
+                            extra.named = name.is_some();
+                            extra.skip = name.as_deref() == Some("skip");
+                        }
+                        "isRequired" => {
+                            extra.required = map.next_value::<LenientFlag>()?.0;
+                        }
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
                     }
                 }
-                let skip = name.as_deref() == Some("skip");
-                Ok(WireExtras {
-                    skip,
-                    needs_input: required && !skip,
-                })
+                Ok(extra)
             }
         }
-        d.deserialize_any(V).map(WireExtraEntry)
+        d.deserialize_any(V).map(WireExtra)
     }
 }
 
-/// Legacy `extraSupported` / `extraRequired: ["skip", ...]`.
-/// `needs_input` is true when a name other than `skip` is listed.
-struct WireExtraNames(WireExtras);
-
-impl<'de> Deserialize<'de> for WireExtraNames {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = WireExtras;
-            lenient_visitor!(WireExtras);
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(WireExtras::default())
-            }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(WireExtras::default())
-            }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(WireExtras::default())
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(WireExtras::default())
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                drain_map(map).map(|_| WireExtras::default())
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = WireExtras::default();
-                while let Some(LenientStr(value)) = seq.next_element()? {
-                    match value.as_deref() {
-                        Some("skip") => out.skip = true,
-                        Some(_) => out.needs_input = true,
-                        None => {}
-                    }
-                }
-                Ok(out)
-            }
-        }
-        d.deserialize_any(V).map(WireExtraNames)
-    }
-}
-
-/// A boolean field: `true` only for a JSON `true`.
+/// `true` only for the JSON value `true`.
 struct LenientFlag(bool);
 
 impl<'de> Deserialize<'de> for LenientFlag {
@@ -737,11 +703,11 @@ impl<'de> Deserialize<'de> for LenientFlag {
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("any JSON value")
             }
-            fn visit_bool<E: de::Error>(self, v: bool) -> Result<bool, E> {
-                Ok(v)
-            }
             fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
                 Ok(false)
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<bool, E> {
+                Ok(v)
             }
             fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
                 Ok(false)
@@ -1001,8 +967,9 @@ pub(crate) enum Cold {
     Fallback,
     /// Use the fallback now and fetch the manifest in the background.
     Refresh,
-    /// The same for shelf lists, which are read before anyone needs the addon:
-    /// a failure is not remembered, so the next search still asks the addon.
+    /// The same for shelf lists, which are read before anyone needs the addon
+    /// (at startup, for one): a failure only holds back other prewarms, so the
+    /// next search still asks the addon itself.
     Prewarm,
     /// Fetch the manifest and wait up to this long for it.
     Wait(Duration),
@@ -1016,8 +983,21 @@ struct Slot {
     epoch: u64,
     good: Option<(Arc<ManifestCaps>, Instant)>,
     failed_at: Option<Instant>,
+    /// The same for a [`Cold::Prewarm`] fetch.
+    prewarm_failed_at: Option<Instant>,
     /// Closed (sender dropped) when the in-flight background fetch ends.
     refreshing: Option<watch::Receiver<()>>,
+}
+
+impl Slot {
+    /// Whether the last fetch of any kind failed within [`FAILURE_TTL`].
+    fn failed_recently(&self, now: Instant) -> bool {
+        within_failure_ttl(self.failed_at, now) || within_failure_ttl(self.prewarm_failed_at, now)
+    }
+}
+
+fn within_failure_ttl(failed_at: Option<Instant>, now: Instant) -> bool {
+    failed_at.is_some_and(|at| now.saturating_duration_since(at) < FAILURE_TTL)
 }
 
 #[derive(Default)]
@@ -1036,6 +1016,7 @@ impl CacheState {
                 epoch: self.next_epoch,
                 good: None,
                 failed_at: None,
+                prewarm_failed_at: None,
                 refreshing: None,
             };
             self.slots.insert(key.clone(), slot);
@@ -1087,8 +1068,8 @@ impl CapsCache {
     /// - stale positive caps are returned and refreshed in the background;
     /// - with no positive caps, `cold` decides between the fallback (`None`),
     ///   a background fetch, or a bounded wait for one;
-    /// - a failure within [`FAILURE_TTL`] is not retried, unless it was a
-    ///   [`Cold::Prewarm`] one.
+    /// - a failure within [`FAILURE_TTL`] is not retried, except that callers
+    ///   who need the caps ignore one of a [`Cold::Prewarm`] fetch.
     ///
     /// Fetches run on a detached task: dropping this future (a caller's
     /// timeout) never cancels a fetch other callers wait for.
@@ -1114,9 +1095,10 @@ impl CapsCache {
                 .good
                 .as_ref()
                 .is_some_and(|(_, at)| now.saturating_duration_since(*at) < CAPS_TTL);
-            let failed_recently = slot
-                .failed_at
-                .is_some_and(|at| now.saturating_duration_since(at) < FAILURE_TTL);
+            let failed_recently = match cold {
+                Cold::Fallback | Cold::Prewarm => slot.failed_recently(now),
+                Cold::Refresh | Cold::Wait(_) => within_failure_ttl(slot.failed_at, now),
+            };
             if !fresh && !failed_recently && slot.refreshing.is_none() {
                 let (done, receiver) = watch::channel(());
                 slot.refreshing = Some(receiver);
@@ -1145,6 +1127,16 @@ impl CapsCache {
         // `changed` returns as soon as the fetch task drops its sender.
         let _ = tokio::time::timeout(limit, receiver.changed()).await;
         self.peek(key)
+    }
+
+    /// Whether `key` failed within [`FAILURE_TTL`]: no fetch is coming that
+    /// could still produce caps.
+    pub(crate) fn failed_recently(&self, key: &CapsKey) -> bool {
+        let now = (self.clock)();
+        self.lock()
+            .slots
+            .get(key)
+            .is_some_and(|slot| slot.failed_recently(now))
     }
 
     /// Positive caps for `key` without refreshing anything.
@@ -1186,8 +1178,9 @@ impl CapsCache {
             Ok(caps) => {
                 slot.good = Some((Arc::new(caps), now));
                 slot.failed_at = None;
+                slot.prewarm_failed_at = None;
             }
-            Err(_) if background == Some(Cold::Prewarm) => {}
+            Err(_) if background == Some(Cold::Prewarm) => slot.prewarm_failed_at = Some(now),
             Err(_) => slot.failed_at = Some(now),
         }
     }
@@ -1242,6 +1235,15 @@ pub(crate) async fn probe_configured(
         cache.publish(&key, epoch, caps, None);
     }
     fetched?.usable()
+}
+
+/// Publish the manifest a probe already fetched for the URL `addon` is now
+/// configured with, so a just-added addon starts out warm.
+pub(crate) fn seed(cache: &CapsCache, addon: &StremioAddon, probe: &ManifestProbe) {
+    let key = CapsKey::of(addon);
+    if let (Some(caps), Some(epoch)) = (&probe.caps, cache.begin(&key)) {
+        cache.publish(&key, epoch, Ok((**caps).clone()), None);
+    }
 }
 
 #[cfg(test)]
@@ -1860,8 +1862,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_prewarm_leaves_the_next_search_free_to_ask() {
-        let cache = Arc::new(CapsCache::new());
+    async fn a_failed_prewarm_is_not_repeated_but_the_next_search_still_asks() {
+        let clock = TestClock::new();
+        let cache = cache_with(&clock);
         let k = key("aio");
         cache.retain([k.clone()]);
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1870,12 +1873,23 @@ mod tests {
                 .caps(&k, cold, fetcher(&calls, Duration::ZERO, result))
                 .await;
             settle().await;
-            caps
+            (caps.is_some(), calls.load(Ordering::SeqCst))
         };
+        let down = || Err(AddonError::Network);
+        assert_eq!(ask(Cold::Prewarm, down()).await, (false, 1));
+        assert!(cache.failed_recently(&k), "no shelf is about to arrive");
+        // Neither another shelf list nor a plain IMDb search asks again.
+        assert_eq!(ask(Cold::Prewarm, Ok(kitsu_caps())).await, (false, 1));
+        assert_eq!(ask(Cold::Fallback, Ok(kitsu_caps())).await, (false, 1));
+        clock.advance(FAILURE_TTL);
+        assert_eq!(ask(Cold::Prewarm, down()).await, (false, 2));
+        // A search that needs the manifest does, and its own failure counts.
         let wait = Cold::Wait(Duration::from_secs(1));
-        assert!(ask(Cold::Prewarm, Err(AddonError::Network)).await.is_none());
-        assert!(ask(wait, Ok(kitsu_caps())).await.is_some());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ask(wait, down()).await, (false, 3));
+        assert_eq!(ask(wait, Ok(kitsu_caps())).await, (false, 3));
+        clock.advance(FAILURE_TTL);
+        assert_eq!(ask(wait, Ok(kitsu_caps())).await, (true, 4));
+        assert!(!cache.failed_recently(&k));
     }
 
     #[tokio::test]

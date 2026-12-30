@@ -441,6 +441,10 @@ pub struct DiscoveryCatalog {
     pub categories: Vec<DiscoveryCategory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<LibraryDiscoverySummary>,
+    /// A custom addon's manifest is still being fetched, so its catalog
+    /// shelves may be missing. Ask again in a few seconds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub addon_catalogs_warming: bool,
 }
 
 /// Season metadata summary inside a series detail view.
@@ -1488,6 +1492,11 @@ pub struct SetupAddonValidateResponse {
     pub sample_no_size: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_unreachable: Option<usize>,
+    /// Catalog shelves of a configured addon (`id`) that passed the check, as
+    /// in [`AddonInfo`]. Empty when its manifest lists none; absent when the
+    /// check says nothing about them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogs: Option<Vec<AddonCatalogChoice>>,
     /// Non-fatal advice, e.g. none of the sampled streams are playable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,

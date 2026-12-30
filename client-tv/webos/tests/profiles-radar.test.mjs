@@ -488,6 +488,27 @@ test("Catch relinquishes the LG playhead before pause, Back and the next Play", 
   }
 });
 
+test("a film playing under its IMDb id yields to a takeover under its TMDb id, and the reverse", async () => {
+  for (const [ours, theirs] of [["movie:tt0133093", "movie:603"], ["movie:603", "movie:tt0133093"]]) {
+    const { start, player, handleWsEvent } = shell(sam);
+    await start();
+    await player.start({ mediaId: ours, playbackId: "ours", url: "https://video.test/tv" });
+    player.video.pause = () => { player.video.paused = true; };
+    const moved = { type: "playhead_moved", viewer_id: sam, media_id: theirs, playback_id: "den",
+      prev_playback_id: "ours", owner_device: "den", epoch: 2, position_secs: 112 };
+    handleWsEvent({ ...moved, prev_playback_id: "someone-else" });
+    handleWsEvent({ ...moved, media_id: ours.slice(0, -1) + "9" });
+    handleWsEvent({ ...moved, season: 1, episode: 1 });
+    assert.equal(player.yielded, false, ours);
+    handleWsEvent(moved);
+    assert.equal(player.yielded, true, ours);
+    assert.equal(player.video.paused, true, ours);
+    // Undo names this play again.
+    handleWsEvent({ ...moved, playback_id: "ours", prev_playback_id: "den", epoch: 3 });
+    assert.equal(player.yielded, false, ours);
+  }
+});
+
 test("a stale Home and episode detail cannot rewind the phone's Catch position used by the next Play", async () => {
   for (const order of ["in-flight", "after-event", "dated"]) {
     const { start, server, requests, player, brain, state, executeCommand, handleWsEvent } = shell(sam);
@@ -3585,4 +3606,168 @@ test("Radar keeps found milestones and bounded household copy on reads and write
   assert.deepEqual(actions().at(-1), {
     action: "radar", ok: true, media_id: "movie:8", mode: "copy", items: [], outcome: "already_available",
   });
+});
+
+// ---------------- Custom addon catalogs ----------------
+
+const shelf = id => ({ id, label: id, group: "list", section: "movies" });
+
+const warmingShell = async () => {
+  const tv = shell();
+  tv.document.hidden = false;
+  tv.catalog = { categories: [shelf("trending_movies")], addon_catalogs_warming: true };
+  tv.server.route = req => req.path === "discovery" && response(tv.catalog);
+  tv.reads = () => tv.requests("discovery").length;
+  tv.fed = () => tv.feeds.filter(f => f.kind === ABI.FeedKind.discovery).map(f => f.data.categories.map(c => c.id));
+  tv.waiting = () => [...tv.timers.values()].filter(t => t.ms === 2500).length;
+  // Fires the discovery retry, if one is waiting.
+  tv.passRetry = async () => {
+    for (const [id, timer] of [...tv.timers]) {
+      if (timer.ms !== 2500) continue;
+      tv.timers.delete(id);
+      timer.fn();
+    }
+    for (let i = 0; i < 5; i++) await flush();
+  };
+  await tv.start();
+  return tv;
+};
+
+test("shelves of an addon the Brain is still reading arrive without a reconnect", async () => {
+  const tv = await warmingShell();
+  assert.equal(tv.reads(), 1);
+  assert.deepEqual(tv.fed(), [["trending_movies"]]);
+  await tv.passRetry();
+  assert.equal(tv.reads(), 2);
+  assert.equal(tv.fed().length, 1, "the same catalog is not applied again");
+  tv.catalog = { categories: [shelf("trending_movies"), shelf("addoncat:lists:movie:top")] };
+  await tv.passRetry();
+  assert.deepEqual(tv.fed().at(-1), ["trending_movies", "addoncat:lists:movie:top"]);
+  assert.equal(tv.fed().length, 2);
+  assert.equal(tv.waiting(), 0, "warm: nothing left to wait for");
+});
+
+test("discovery retries are bounded, survive one failure, and end with the viewer, the connection or the app", async () => {
+  const tv = await warmingShell();
+  tv.server.route = req => /discovery$/.test(req.path) && response({ error: "down" }, 503);
+  await tv.passRetry();
+  tv.server.route = req => req.path === "discovery" && response(tv.catalog);
+  for (let i = 0; i < 5; i++) await tv.passRetry();
+  assert.equal(tv.reads(), 4, "three retries for one load");
+
+  for (const end of [
+    async () => { tv.executeCommand(select(sam)); await flush(); await flush(); },
+    async () => { tv.brain.connected = false; await tv.passRetry(); tv.brain.connected = true; },
+    async () => { tv.document.hidden = true; tv.document.visibilitychangeHandler(); tv.document.hidden = false; },
+  ]) {
+    tv.executeCommand({ cmd: "load_discovery" });
+    for (let i = 0; i < 5; i++) await flush();
+    assert.equal(tv.waiting(), 1);
+    tv.server.route = req => req.path === "discovery" && response({ categories: [] });
+    const before = tv.reads();
+    if (!tv.document.visibilitychangeHandler) tv.bindInput();
+    await end();
+    for (let i = 0; i < 5; i++) await flush();
+    assert.equal(tv.waiting(), 0);
+    // Only a new viewer's own first load may still read discovery.
+    assert.ok(tv.reads() - before <= 1);
+    tv.server.route = req => req.path === "discovery" && response(tv.catalog);
+  }
+  assert.equal(tv.brain.viewer.id, sam);
+});
+
+test("a failed base discovery keeps the shelves, whatever the anime catalog says, and is asked again", async () => {
+  const tv = await warmingShell();
+  const shelves = ["trending_movies", "addoncat:lists:movie:top"];
+  tv.catalog = { categories: shelves.map(shelf) };
+  await tv.passRetry();
+  assert.deepEqual(tv.fed().at(-1), shelves);
+  const fed = tv.fed().length;
+
+  const partial = req => {
+    if (req.path === "discovery") return response({ error: "down" }, 503);
+    if (req.path === "anime/discovery") return response({ categories: [] });
+  };
+  tv.server.route = partial;
+  tv.executeCommand({ cmd: "load_discovery" });
+  for (let i = 0; i < 5; i++) await flush();
+  assert.equal(tv.fed().length, fed, "nothing replaced the shelves");
+  assert.equal(tv.waiting(), 1);
+  await tv.passRetry();
+  assert.equal(tv.fed().length, fed);
+
+  tv.catalog = { categories: [shelf("popular_movies")] };
+  tv.server.route = req => req.path === "discovery" ? response(tv.catalog) : partial(req);
+  await tv.passRetry();
+  assert.deepEqual(tv.fed().at(-1), ["popular_movies"]);
+  assert.equal(tv.waiting(), 0);
+});
+
+test("a base discovery that cannot be read keeps the shelves and is asked again", async () => {
+  const whole = JSON.stringify({ categories: [shelf("trending_movies"), shelf("popular_movies")] });
+  const entries = [
+    [null], ["trending_movies"], [{}], [shelf("trending_movies"), null],
+    ...["id", "section", "label"].flatMap(key => [undefined, "", 7].map(bad => [{ ...shelf("trending_movies"), [key]: bad }])),
+  ].map(categories => JSON.stringify({ categories }));
+  assert.equal(entries[0], '{"categories":[null]}');
+  for (const text of [whole.slice(0, -20), "<html>", "", "null", "[]", "{}", '{"categories":{}}', ...entries]) {
+    const tv = await warmingShell();
+    const shelves = ["trending_movies", "addoncat:lists:movie:top"];
+    tv.catalog = { categories: shelves.map(shelf) };
+    await tv.passRetry();
+    const fed = tv.fed().length;
+    const unreadable = req => {
+      if (req.path === "discovery") return { ok: true, status: 200, text: async () => text };
+      if (req.path === "anime/discovery") return response({ categories: [shelf("popular_anime")] });
+    };
+    tv.server.route = unreadable;
+    const before = tv.reads();
+    tv.executeCommand({ cmd: "load_discovery" });
+    for (let i = 0; i < 5; i++) await flush();
+    for (let i = 0; i < 5; i++) await tv.passRetry();
+    assert.equal(tv.reads() - before, 4, "asked again three times: " + text);
+    assert.equal(tv.fed().length, fed, "nothing replaced the shelves: " + text);
+    assert.deepEqual(tv.fed().at(-1), shelves);
+
+    // The next one that can be read is shown.
+    tv.executeCommand({ cmd: "load_discovery" });
+    for (let i = 0; i < 5; i++) await flush();
+    assert.equal(tv.waiting(), 1);
+    tv.server.route = req => req.path === "discovery" && { ok: true, status: 200, text: async () => whole };
+    await tv.passRetry();
+    assert.deepEqual(tv.fed().at(-1), ["trending_movies", "popular_movies"]);
+    assert.equal(tv.waiting(), 0);
+  }
+});
+
+test("an IMDb-only show loads by that id, its seasons and its episode tray too", async () => {
+  const tv = shell();
+  await tv.start();
+  const detail = (id, tmdb, imdb) => ({
+    item: { id, kind: "series", ids: { tmdb, imdb }, title: "Show" }, active_season: 1,
+    seasons: [{ season_number: 1 }, { season_number: 2 }], episodes: [{ season: 1, episode: 1 }],
+  });
+  tv.server.route = req => {
+    if (req.path === "series/tt0944947") return response(detail("series:1399", 1399, "tt0944947"));
+    if (req.path === "series/tt0000001/season/2") return response({ season: 2, episodes: [] });
+    if (req.path === "series/tt0000002") return response({ code: "NO_EPISODE_LIST", error: "no episode list" }, 404);
+    if (req.path.startsWith("works/by-media/")) return response({ error: "none" }, 404);
+  };
+  const shown = () => tv.feeds.filter(f => f.kind === ABI.FeedKind.series);
+  const settle = async () => { for (let i = 0; i < 5; i++) await flush(); };
+  tv.executeCommand({ cmd: "load_series", imdb_id: "tt0944947", media_id: "series:tt0944947" });
+  await settle();
+  assert.equal(shown().at(-1).data.item.id, "series:1399");
+  tv.executeCommand({ cmd: "load_season", imdb_id: "tt0000001", season: 2 });
+  await settle();
+  assert.equal(shown().at(-1).data.season, 2);
+  // Anime without a franchise spine falls back to the show.
+  tv.executeCommand({ cmd: "load_work", media_id: "anime:tt0944947", imdb_id: "tt0944947" });
+  await settle();
+  assert.equal(shown().at(-1).data.item.id, "series:1399");
+  // No list anywhere: a retryable screen, and what would help.
+  tv.executeCommand({ cmd: "load_series", imdb_id: "tt0000002", media_id: "series:tt0000002" });
+  await settle();
+  assert.equal(shown().at(-1).failed, true);
+  assert.match(tv.el("toast").textContent, /TMDb key/);
 });

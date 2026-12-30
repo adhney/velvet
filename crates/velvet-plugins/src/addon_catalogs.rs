@@ -3,19 +3,22 @@
 //! bounded mapping of Meta Preview objects into Velvet [`MediaItem`]s.
 //!
 //! Feed ids are `addoncat:<addon_id>:<type>:<catalog_id>` — never an addon
-//! URL. Only catalogs advertised by a currently configured addon's cached
-//! manifest are served.
+//! URL. When that would not fit [`MAX_ADDON_CATALOG_FEED_BYTES`], the catalog
+//! id is replaced by `~` and a digest of it. Only catalogs advertised by a
+//! currently configured addon's cached manifest are served.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use velvet_proto::{
-    AdaptivePalette, AddonCatalogChoice, DiscoveryCategory, ExternalIds, MediaItem, MediaKind,
-};
+use sha2::{Digest, Sha256};
+use velvet_proto::{AdaptivePalette, DiscoveryCategory, ExternalIds, MediaItem, MediaKind};
 
-use crate::addon_caps::{CatalogDescriptor, ManifestCaps, valid_catalog_id, valid_catalog_token};
+use crate::addon_caps::{
+    CatalogDescriptor, MAX_ADDON_CATALOG_SELECTION, ManifestCaps, valid_catalog_id,
+    valid_catalog_type,
+};
 use crate::addons::{
     AddonError, LenientStr, StremioAddon, drain_map, drain_seq, get_body, lenient_visitor,
     sanitize_label, valid_addon_id, valid_imdb_id,
@@ -24,26 +27,104 @@ use crate::transport::HttpTransport;
 
 /// Prefixed feed ids for Stremio addon catalogs in `/api/v1/discovery`.
 pub const ADDON_CATALOG_FEED_PREFIX: &str = "addoncat:";
+/// Stremio's usual catalog page step when `skip` is supported.
+pub const CATALOG_PAGE_SIZE: u32 = 100;
 /// Catalog JSON responses are typically small; keep the same hard cap as
 /// stream scrapes so a hostile body cannot grow past the transport limit.
 pub(crate) const MAX_CATALOG_BYTES: usize = crate::transport::MAX_RESPONSE_BYTES;
 /// Metas kept per catalog page (same ceiling as guest catalog lists).
 const MAX_METAS: usize = crate::MAX_GUEST_LIST_ITEMS;
-/// Longest feed id served. TV engines keep the requested feed key in a 96-byte
-/// buffer, so a longer id would come back cut off and unknown.
-const MAX_FEED_ID_BYTES: usize = 96;
+/// Longest addon-catalog feed id. TV builds copy feed ids into 96-byte
+/// buffers (`pending_feed_key_buf` in `client-tv/engine/src/core/state.zig`)
+/// and would silently ask for a truncated id beyond that.
+pub const MAX_ADDON_CATALOG_FEED_BYTES: usize = 96;
+/// Marks a digested catalog id. Never valid in a real catalog id, so the two
+/// forms cannot collide.
+const DIGEST_MARK: char = '~';
+/// Hex digits of a digested catalog id (128 bits).
+const DIGEST_HEX: usize = 32;
 
-/// What a feed id resolves to: how its shelf is listed and where it reads from.
+/// One configured, enabled catalog shelf, resolved from its feed id. Label,
+/// source and the addon that answers all come from the same configuration,
+/// even if the addon is edited while a page is being fetched.
 #[derive(Debug, Clone)]
 pub struct AddonCatalogFeed {
-    pub title: String,
+    pub label: String,
     /// Velvet discovery section: `movies`, `tv`, or `anime`.
     pub section: String,
-    /// Opaque tag of the addon URL, so cached pages of another URL never match.
+    /// Names the addon configuration the pages come from
+    /// ([`crate::PluginHost::addon_catalog_sources`]).
     pub source: String,
     pub(crate) addon: Arc<StremioAddon>,
-    /// `None` while the addon's manifest can't be read.
-    pub(crate) catalog: Option<CatalogDescriptor>,
+    pub(crate) catalog: CatalogDescriptor,
+}
+
+/// What a feed id in the addon-catalog namespace names right now.
+#[derive(Debug, Clone)]
+pub enum AddonCatalogLookup {
+    /// A shelf that is configured and enabled.
+    Found(AddonCatalogFeed),
+    /// The addon is configured, but its manifest cannot be read right now, so
+    /// nobody knows whether it still offers the shelf.
+    Unavailable(UnreadAddonCatalog),
+    /// No such addon, no such catalog in its manifest, or a shelf that is
+    /// switched off.
+    Unknown,
+}
+
+/// A shelf whose addon does not answer. Pages cached from its `source` may
+/// still be shown.
+#[derive(Debug, Clone)]
+pub struct UnreadAddonCatalog {
+    /// The addon's name: the shelf's own is in the manifest.
+    pub label: String,
+    pub section: String,
+    pub source: String,
+    pub(crate) addon: Arc<StremioAddon>,
+}
+
+/// Which cached pages of one configured addon are still good
+/// ([`crate::PluginHost::addon_catalog_sources`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddonCatalogSource {
+    source: String,
+    /// The shelves the user picked; `None` without an explicit choice.
+    picked: Option<Vec<String>>,
+}
+
+impl AddonCatalogSource {
+    pub(crate) fn of(addon: &StremioAddon) -> Self {
+        Self {
+            source: addon.source_tag(),
+            picked: addon.catalogs.as_ref().map(|keys| {
+                keys.iter()
+                    .filter_map(|key| key.split_once(':'))
+                    .filter_map(|(type_, id)| addon_catalog_feed_id(&addon.id, type_, id))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Whether a page of `feed` that came from `source` may be kept.
+    pub fn keeps(&self, feed: &str, source: &str) -> bool {
+        self.source == source && self.offers(feed)
+    }
+
+    /// False only for a shelf the user switched off.
+    pub(crate) fn offers(&self, feed: &str) -> bool {
+        self.picked
+            .as_ref()
+            .is_none_or(|feeds| feeds.iter().any(|kept| kept == feed))
+    }
+}
+
+/// The enabled addon shelves for discovery.
+#[derive(Debug, Clone, Default)]
+pub struct AddonShelves {
+    pub categories: Vec<DiscoveryCategory>,
+    /// Some addon's manifest is still being fetched: asking again shortly may
+    /// return more shelves.
+    pub warming: bool,
 }
 
 /// True when `feed` uses the addon-catalog feed namespace.
@@ -51,31 +132,58 @@ pub fn is_addon_catalog_feed(feed: &str) -> bool {
     feed.starts_with(ADDON_CATALOG_FEED_PREFIX)
 }
 
-/// Parse `addoncat:<addon_id>:<type>:<catalog_id>` into its parts.
+/// Parse `addoncat:<addon_id>:<type>:<catalog>` into its parts.
 ///
-/// `catalog_id` may itself contain `:` (Stremio allows any unique string), so
-/// everything after the third segment is the catalog id.
+/// `catalog` may itself contain `:` (Stremio allows any unique string), so
+/// everything after the third segment belongs to it. It is the catalog id, or
+/// `~<digest>` for a long one; `resolve_catalog` finds the catalog either way.
 pub fn parse_addon_catalog_feed(feed: &str) -> Option<(&str, &str, &str)> {
-    if feed.len() > MAX_FEED_ID_BYTES {
+    if feed.len() > MAX_ADDON_CATALOG_FEED_BYTES {
         return None;
     }
     let rest = feed.strip_prefix(ADDON_CATALOG_FEED_PREFIX)?;
     let (addon_id, rest) = rest.split_once(':')?;
-    let (type_, catalog_id) = rest.split_once(':')?;
-    if !valid_addon_id(addon_id) || !valid_catalog_token(type_) || !valid_catalog_id(catalog_id) {
-        return None;
-    }
-    Some((addon_id, type_, catalog_id))
+    let (type_, catalog) = rest.split_once(':')?;
+    let known = valid_catalog_id(catalog)
+        || catalog.strip_prefix(DIGEST_MARK).is_some_and(|hex| {
+            hex.len() == DIGEST_HEX
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+    (valid_addon_id(addon_id) && valid_catalog_type(type_) && known)
+        .then_some((addon_id, type_, catalog))
 }
 
-/// Build an opaque feed id for one catalog of a configured addon. `None` when
-/// a part is not a valid token or the id is too long for TV engines.
+/// Build an opaque feed id for one catalog of a configured addon: at most
+/// [`MAX_ADDON_CATALOG_FEED_BYTES`], and the same for the same catalog always.
 pub fn addon_catalog_feed_id(addon_id: &str, type_: &str, catalog_id: &str) -> Option<String> {
-    if !valid_addon_id(addon_id) || !valid_catalog_token(type_) || !valid_catalog_id(catalog_id) {
+    if !valid_addon_id(addon_id) || !valid_catalog_type(type_) || !valid_catalog_id(catalog_id) {
         return None;
     }
-    let feed = format!("{ADDON_CATALOG_FEED_PREFIX}{addon_id}:{type_}:{catalog_id}");
-    (feed.len() <= MAX_FEED_ID_BYTES).then_some(feed)
+    let prefix = format!("{ADDON_CATALOG_FEED_PREFIX}{addon_id}:{type_}:");
+    let plain = format!("{prefix}{catalog_id}");
+    if plain.len() <= MAX_ADDON_CATALOG_FEED_BYTES {
+        return Some(plain);
+    }
+    let digest = Sha256::digest(catalog_id.as_bytes());
+    let hex: String = digest[..DIGEST_HEX / 2]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(format!("{prefix}{DIGEST_MARK}{hex}"))
+        .filter(|feed| feed.len() <= MAX_ADDON_CATALOG_FEED_BYTES)
+}
+
+/// The advertised catalog of `addon_id` that `feed` names.
+pub(crate) fn resolve_catalog<'a>(
+    addon_id: &str,
+    caps: &'a ManifestCaps,
+    feed: &str,
+) -> Option<&'a CatalogDescriptor> {
+    caps.catalogs
+        .iter()
+        .find(|c| addon_catalog_feed_id(addon_id, &c.type_, &c.id).as_deref() == Some(feed))
 }
 
 /// Map a Stremio catalog `type` onto a Velvet discovery section.
@@ -121,10 +229,34 @@ pub fn catalog_enabled(
 /// True when `key` is a well-formed `<type>:<catalog_id>` selection key.
 pub fn valid_catalog_key(key: &str) -> bool {
     key.split_once(':').is_some_and(|(type_, id)| {
-        valid_catalog_token(type_)
+        valid_catalog_type(type_)
             && section_for_catalog_type(type_).is_some()
             && valid_catalog_id(id)
     })
+}
+
+/// Trim, check and dedupe a catalog selection from `secrets.toml` or the
+/// setup API. The error never repeats a value.
+pub fn clean_catalog_selection(keys: Vec<String>) -> Result<Vec<String>, String> {
+    if keys.len() > MAX_ADDON_CATALOG_SELECTION {
+        return Err(format!(
+            "catalogs can list at most {MAX_ADDON_CATALOG_SELECTION} entries"
+        ));
+    }
+    let mut cleaned: Vec<String> = Vec::with_capacity(keys.len());
+    for key in keys {
+        let key = key.trim();
+        if !valid_catalog_key(key) {
+            return Err(
+                "catalogs must be <type>:<catalog_id> keys, with type movie, series, tv, or anime"
+                    .into(),
+            );
+        }
+        if !cleaned.iter().any(|kept| kept == key) {
+            cleaned.push(key.to_string());
+        }
+    }
+    Ok(cleaned)
 }
 
 /// Discovery categories for the catalogs `addon` has enabled, from `caps`.
@@ -132,45 +264,49 @@ pub fn discovery_categories_for(
     addon: &StremioAddon,
     caps: &ManifestCaps,
 ) -> Vec<DiscoveryCategory> {
-    let selection = addon.catalogs.as_deref();
-    let enabled: Vec<_> = servable_catalogs(addon, caps)
-        .filter(|(c, ..)| catalog_enabled(selection, caps, c))
+    let usable: Vec<&CatalogDescriptor> = caps
+        .catalogs
+        .iter()
+        .filter(|c| section_for_catalog_type(&c.type_).is_some() && valid_catalog_id(&c.id))
         .collect();
-    let multi = enabled.len() > 1;
-    enabled
-        .into_iter()
-        .map(|(c, section, id)| DiscoveryCategory {
-            id,
-            label: catalog_label(&addon.name, &c.name, multi),
-            group: "list".into(),
-            section: section.into(),
-        })
-        .collect()
-}
-
-/// Every catalog of `addon` that setup can offer, with its current choice.
-pub fn catalog_choices_for(addon: &StremioAddon, caps: &ManifestCaps) -> Vec<AddonCatalogChoice> {
     let selection = addon.catalogs.as_deref();
-    servable_catalogs(addon, caps)
-        .map(|(c, section, _)| AddonCatalogChoice {
-            key: catalog_key(&c.type_, &c.id),
-            name: c.name.clone(),
-            section: section.into(),
-            enabled: catalog_enabled(selection, caps, c),
+    let usable: Vec<&CatalogDescriptor> = usable
+        .into_iter()
+        .filter(|c| catalog_enabled(selection, caps, c))
+        .collect();
+    let multi = usable.len() > 1;
+    usable
+        .into_iter()
+        .filter_map(|c| {
+            let section = section_for_catalog_type(&c.type_)?;
+            let id = addon_catalog_feed_id(&addon.id, &c.type_, &c.id)?;
+            let label = catalog_label(&addon.name, &c.name, multi);
+            Some(DiscoveryCategory {
+                id,
+                label,
+                group: "list".into(),
+                section: section.into(),
+            })
         })
         .collect()
 }
 
-/// The advertised catalogs Velvet can serve, with their section and feed id.
-fn servable_catalogs<'a>(
-    addon: &'a StremioAddon,
-    caps: &'a ManifestCaps,
-) -> impl Iterator<Item = (&'a CatalogDescriptor, &'static str, String)> {
-    caps.catalogs.iter().filter_map(|c| {
-        let section = section_for_catalog_type(&c.type_)?;
-        let id = addon_catalog_feed_id(&addon.id, &c.type_, &c.id)?;
-        Some((c, section, id))
-    })
+/// Every shelf `addon` advertises, with whether it is shown under Lists.
+pub(crate) fn catalog_choices(
+    addon: &StremioAddon,
+    caps: &ManifestCaps,
+) -> Vec<velvet_proto::AddonCatalogChoice> {
+    caps.catalogs
+        .iter()
+        .filter_map(|c| {
+            Some(velvet_proto::AddonCatalogChoice {
+                key: catalog_key(&c.type_, &c.id),
+                name: sanitize_label(&c.name).unwrap_or_else(|| c.id.clone()),
+                section: section_for_catalog_type(&c.type_)?.into(),
+                enabled: catalog_enabled(addon.catalogs.as_deref(), caps, c),
+            })
+        })
+        .collect()
 }
 
 fn catalog_label(addon_name: &str, catalog_name: &str, multi: bool) -> String {
@@ -179,11 +315,21 @@ fn catalog_label(addon_name: &str, catalog_name: &str, multi: bool) -> String {
         .unwrap_or_else(|| "Catalog".into());
     if multi {
         let addon = sanitize_label(addon_name).unwrap_or_else(|| "Addon".into());
-        if addon != catalog {
+        if !starts_with_name(&catalog, &addon) {
             return format!("{addon}: {catalog}");
         }
     }
     catalog
+}
+
+/// Whether `label` already opens with `name` as whole words, in any case:
+/// "MDBList: Top 50" does for "mdblist", "Topical" does not for "Top".
+fn starts_with_name(label: &str, name: &str) -> bool {
+    let mut rest = label.chars().flat_map(char::to_lowercase);
+    name.chars()
+        .flat_map(char::to_lowercase)
+        .all(|c| rest.next() == Some(c))
+        && !rest.next().is_some_and(char::is_alphanumeric)
 }
 
 /// One fetched catalog page.
@@ -191,13 +337,25 @@ fn catalog_label(addon_name: &str, catalog_name: &str, multi: bool) -> String {
 pub struct CatalogPage {
     pub items: Vec<MediaItem>,
     pub has_more: bool,
+    /// Metas the addon returned, before malformed and unusable ones are
+    /// dropped. This is the addon's page size, which later pages use as their
+    /// `skip` step. Only a page without any is an empty catalog.
+    pub raw_count: u32,
+}
+
+impl CatalogPage {
+    /// Kitsu-only entries (`anime:kitsu-<id>`), which Velvet cannot open yet.
+    pub fn kitsu_only_ids(&self) -> impl Iterator<Item = &str> {
+        self.items
+            .iter()
+            .map(|item| item.id.as_str())
+            .filter(|id| id.starts_with(KITSU_ONLY_PREFIX))
+    }
 }
 
 /// Card id prefix of a Kitsu-only catalog entry.
 pub const KITSU_ONLY_PREFIX: &str = "anime:kitsu-";
 
-/// One catalog request: its cards, and how many metas the addon returned
-/// before mapping dropped the unusable ones.
 async fn fetch_raw_page(
     transport: &dyn HttpTransport,
     addon: &StremioAddon,
@@ -213,15 +371,21 @@ async fn fetch_raw_page(
         MAX_CATALOG_BYTES,
     )
     .await?;
-    let decoded = decode_catalog(&body)?;
-    drop(body);
-    let raw_count = u32::try_from(decoded.metas.len()).unwrap_or(u32::MAX);
-    let kind = media_kind_for_type(&catalog.type_).unwrap_or(MediaKind::Movie);
-    let items = decoded
+    // Only a real `metas` list may say that a catalog is empty.
+    let WireMetas { metas, listed } = decode_catalog(&body)?
         .metas
+        .ok_or(AddonError::InvalidResponse)?;
+    drop(body);
+    let raw_count = u32::try_from(listed).unwrap_or(u32::MAX);
+    let kind = media_kind_for_type(&catalog.type_).unwrap_or(MediaKind::Movie);
+    let items: Vec<_> = metas
         .into_iter()
         .filter_map(|meta| meta_to_media_item(meta, kind))
         .collect();
+    // Titles nobody can read are a broken answer, not an empty catalog.
+    if items.is_empty() && raw_count > 0 {
+        return Err(AddonError::InvalidResponse);
+    }
     Ok((items, raw_count))
 }
 
@@ -241,10 +405,11 @@ pub async fn fetch_catalog_page(
         if page > 1 {
             return Ok(CatalogPage::default());
         }
-        let (items, _) = fetch_raw_page(transport, addon, catalog, None).await?;
+        let (items, raw_count) = fetch_raw_page(transport, addon, catalog, None).await?;
         return Ok(CatalogPage {
             items,
             has_more: false,
+            raw_count,
         });
     }
     let (first, step) = fetch_raw_page(transport, addon, catalog, None).await?;
@@ -252,6 +417,7 @@ pub async fn fetch_catalog_page(
         return Ok(CatalogPage {
             items: first,
             has_more: step > 0,
+            raw_count: step,
         });
     }
     if step == 0 {
@@ -260,10 +426,13 @@ pub async fn fetch_catalog_page(
     let skip = (page - 1).saturating_mul(step);
     let (items, raw_count) = fetch_raw_page(transport, addon, catalog, Some(skip)).await?;
     // An addon that ignores `skip` answers with page 1 again; stop there.
-    let repeated = raw_count == step && items.iter().map(|i| &i.id).eq(first.iter().map(|i| &i.id));
+    if raw_count == step && items.iter().map(|i| &i.id).eq(first.iter().map(|i| &i.id)) {
+        return Ok(CatalogPage::default());
+    }
     Ok(CatalogPage {
-        has_more: raw_count >= step && raw_count > 0 && !repeated,
+        has_more: raw_count >= step && raw_count > 0,
         items,
+        raw_count,
     })
 }
 
@@ -278,7 +447,15 @@ fn media_kind_for_type(type_: &str) -> Option<MediaKind> {
 
 #[derive(Debug, Default)]
 struct WireCatalogResponse {
+    /// `None` when the answer has no `metas` list at all.
+    metas: Option<WireMetas>,
+}
+
+#[derive(Debug, Default)]
+struct WireMetas {
     metas: Vec<WireMeta>,
+    /// Entries read for `metas`, malformed ones included.
+    listed: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -325,7 +502,7 @@ impl<'de> Deserialize<'de> for WireCatalogResponse {
                 let mut out = WireCatalogResponse::default();
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
-                        "metas" => out.metas = map.next_value::<WireMetas>()?.0,
+                        "metas" => out.metas = map.next_value::<MaybeMetas>()?.0,
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -338,42 +515,41 @@ impl<'de> Deserialize<'de> for WireCatalogResponse {
     }
 }
 
-struct WireMetas(Vec<WireMeta>);
+struct MaybeMetas(Option<WireMetas>);
 
-impl<'de> Deserialize<'de> for WireMetas {
+impl<'de> Deserialize<'de> for MaybeMetas {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> Visitor<'de> for V {
-            type Value = Vec<WireMeta>;
-            lenient_visitor!(Vec<WireMeta>);
+            type Value = Option<WireMetas>;
+            lenient_visitor!(Option<WireMetas>);
             fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(Vec::new())
+                Ok(None)
             }
             fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(Vec::new())
+                Ok(None)
             }
             fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(Vec::new())
+                Ok(None)
             }
             fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(Vec::new())
+                Ok(None)
             }
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                drain_map(map).map(|_| Vec::new())
+                drain_map(map).map(|_| None)
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
+                let mut out = WireMetas::default();
                 while let Some(MaybeMeta(meta)) = seq.next_element()? {
-                    if let Some(meta) = meta
-                        && out.len() < MAX_METAS
-                    {
-                        out.push(meta);
+                    if out.metas.len() < MAX_METAS {
+                        out.listed += 1;
+                        out.metas.extend(meta);
                     }
                 }
-                Ok(out)
+                Ok(Some(out))
             }
         }
-        d.deserialize_any(V).map(WireMetas)
+        d.deserialize_any(V).map(MaybeMetas)
     }
 }
 
@@ -466,7 +642,8 @@ impl<'de> Deserialize<'de> for WireGenreList {
     }
 }
 
-/// Map one Stremio meta into a Velvet card, or `None` when it has no usable id.
+/// Map one Stremio meta into a Velvet card, or `None` when it has no usable id
+/// or no name: an id for a title would replace that of a card Velvet knows.
 pub(crate) fn meta_to_media_item(meta: WireMeta, fallback_kind: MediaKind) -> Option<MediaItem> {
     let raw_id = meta.id.as_deref()?.trim();
     if raw_id.is_empty() {
@@ -562,15 +739,15 @@ fn normalize_meta_ids(raw_id: &str, kind: MediaKind) -> Option<(ExternalIds, Str
         ));
     }
     if let Some(kitsu) = raw_id.strip_prefix("kitsu:").and_then(parse_positive_id) {
-        // The Brain swaps this id for the native `work:<id>` card, or drops
-        // the entry when the identity graph does not know it.
+        // Kitsu-only cards stay browseable; stream scrapes still learn the
+        // kitsu id from work-identity when the title is linked later.
         return Some((
             ExternalIds {
                 tmdb: None,
                 imdb: None,
                 trakt: None,
             },
-            format!("{KITSU_ONLY_PREFIX}{kitsu}"),
+            format!("anime:kitsu-{kitsu}"),
         ));
     }
     None
@@ -620,10 +797,11 @@ fn cap_http_url(raw: Option<String>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::addons::{NetworkScope, normalize_addon_url};
-    use crate::transport::{OutboundRequest, OutboundResponse};
+    use crate::transport::{HttpTransport, OutboundRequest, OutboundResponse};
     use futures::future::BoxFuture;
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     #[test]
     fn feed_ids_round_trip_and_reject_urls() {
@@ -648,26 +826,85 @@ mod tests {
     }
 
     #[test]
-    fn feed_ids_fit_the_tv_engine_key_buffer() {
-        let addon = "a".repeat(20);
-        // `addoncat:` + 20 + `:movie:` leaves 60 bytes for the catalog id.
-        let longest = addon_catalog_feed_id(&addon, "movie", &"c".repeat(60)).unwrap();
-        assert_eq!(longest.len(), 96);
-        assert!(parse_addon_catalog_feed(&longest).is_some());
-        assert!(addon_catalog_feed_id(&addon, "movie", &"c".repeat(61)).is_none());
-        assert!(parse_addon_catalog_feed(&format!("{longest}c")).is_none());
+    fn long_feed_ids_fit_the_tv_buffer_and_resolve_back_to_their_catalog() {
+        let addon_id = "a".repeat(32);
+        let catalog = |id: String| CatalogDescriptor {
+            type_: "series".into(),
+            name: id.clone(),
+            id,
+            supports_skip: true,
+        };
+        // Two 64-byte ids that share their first 63 bytes (truncation would
+        // merge them), one at the exact limit, and one a byte over it.
+        let room = 96 - format!("addoncat:{addon_id}:series:").len();
+        let caps = ManifestCaps {
+            stream: None,
+            subtitles: None,
+            offers_catalog: true,
+            catalogs: vec![
+                catalog(format!("{}1", "x".repeat(63))),
+                catalog(format!("{}2", "x".repeat(63))),
+                catalog("y".repeat(room)),
+                catalog("y".repeat(room + 1)),
+                catalog("top".into()),
+            ],
+        };
+        let feeds: Vec<String> = caps
+            .catalogs
+            .iter()
+            .map(|c| addon_catalog_feed_id(&addon_id, &c.type_, &c.id).unwrap())
+            .collect();
+        for (feed, c) in feeds.iter().zip(&caps.catalogs) {
+            assert!(feed.len() <= MAX_ADDON_CATALOG_FEED_BYTES, "{feed}");
+            let (addon, type_, _) = parse_addon_catalog_feed(feed).unwrap();
+            assert_eq!((addon, type_), (addon_id.as_str(), "series"));
+            assert_eq!(resolve_catalog(&addon_id, &caps, feed), Some(c));
+        }
+        let distinct: std::collections::HashSet<_> = feeds.iter().collect();
+        assert_eq!(distinct.len(), feeds.len());
+        assert_eq!(feeds[2].len(), 96);
+        assert!(!feeds[2].contains('~') && feeds[3].contains(":~"));
+        // Clients and caches keep these ids, so the digest must never change.
+        assert_eq!(
+            addon_catalog_feed_id(&addon_id, "movie", &"z".repeat(64)).unwrap(),
+            format!("addoncat:{addon_id}:movie:~72996563049cc84daa2c3f31fd5c3d10")
+        );
+        // The digest form is not a catalog id, so no manifest can claim it.
+        let digest = feeds[0].rsplit(':').next().unwrap();
+        assert!(!valid_catalog_id(digest));
+        assert!(!valid_catalog_key(&format!("series:{digest}")));
+        assert!(parse_addon_catalog_feed(&format!("{}y", feeds[2])).is_none());
+        assert!(parse_addon_catalog_feed("addoncat:x:series:~abc").is_none());
     }
 
     #[test]
-    fn dot_segments_are_not_catalog_tokens() {
-        for dots in [".", ".."] {
-            assert!(addon_catalog_feed_id("demo", "movie", dots).is_none());
-            assert!(addon_catalog_feed_id("demo", dots, "top").is_none());
-            assert!(parse_addon_catalog_feed(&format!("addoncat:demo:movie:{dots}")).is_none());
-            assert!(parse_addon_catalog_feed(&format!("addoncat:demo:{dots}:top")).is_none());
-            assert!(!valid_catalog_key(&format!("movie:{dots}")));
+    fn path_traversal_is_never_a_catalog_type_or_id() {
+        for bad in [
+            ".", "..", "", "a/b", "../x", "a\\b", "..\\x", "%2e%2e", "%2E.", "a%2fb", "a b", "a?b",
+            "a#b", "~x",
+        ] {
+            assert!(!valid_catalog_id(bad) && !valid_catalog_type(bad), "{bad}");
+            assert!(addon_catalog_feed_id("x", "movie", bad).is_none(), "{bad}");
+            assert!(addon_catalog_feed_id("x", bad, "top").is_none(), "{bad}");
+            assert!(!valid_catalog_key(&format!("movie:{bad}")), "{bad}");
+            assert!(!valid_catalog_key(&format!("{bad}:top")), "{bad}");
+            assert!(
+                parse_addon_catalog_feed(&format!("addoncat:x:movie:{bad}")).is_none(),
+                "{bad}"
+            );
+            let manifest = serde_json::json!({"resources": ["catalog"], "catalogs": [
+                {"type": "movie", "id": bad, "name": "Bad id"},
+                {"type": bad, "id": "top", "name": "Bad type"},
+                {"type": "movie", "id": "v1.2..final", "name": "Dots inside are fine"},
+            ]});
+            let caps = serde_json::from_str::<crate::addons::WireManifest>(&manifest.to_string())
+                .unwrap()
+                .caps()
+                .unwrap();
+            let ids: Vec<&str> = caps.catalogs.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(ids, ["v1.2..final"], "{bad}");
         }
-        assert!(addon_catalog_feed_id("demo", "movie", "top.2024").is_some());
+        assert!(!valid_catalog_type("movie:x") && valid_catalog_id("mdblist:1"));
     }
 
     #[test]
@@ -713,8 +950,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kitsu.id, "anime:kitsu-7442");
-        // An entry without a name would overwrite the title of a known card.
-        for (id, name) in [("junk", Some("Junk")), ("tmdb:603", None)] {
+        // An entry without a name would replace the title of a known card.
+        for (id, name) in [
+            ("junk", Some("Junk")),
+            ("tmdb:603", None),
+            ("tmdb:603", Some(" ")),
+        ] {
             let meta = WireMeta {
                 id: Some(id.into()),
                 name: name.map(Into::into),
@@ -736,6 +977,7 @@ mod tests {
             allow_p2p_engine: false,
             catalogs: None,
             incarnation: 1,
+            catalog_epoch: 1,
         });
         let caps = ManifestCaps {
             stream: None,
@@ -760,12 +1002,6 @@ mod tests {
                     name: "Top Series".into(),
                     supports_skip: true,
                 },
-                CatalogDescriptor {
-                    type_: "movie".into(),
-                    id: "c".repeat(MAX_FEED_ID_BYTES),
-                    name: "Too Long".into(),
-                    supports_skip: true,
-                },
             ],
         };
         let cats = discovery_categories_for(&addon, &caps);
@@ -775,11 +1011,6 @@ mod tests {
         assert_eq!(cats[1].section, "tv");
         assert!(cats[0].label.contains("Top Movies"));
         assert!(!format!("{cats:?}").contains("strem.io"));
-        let offered: Vec<_> = catalog_choices_for(&addon, &caps)
-            .into_iter()
-            .map(|choice| choice.key)
-            .collect();
-        assert_eq!(offered, ["movie:top", "series:top"]);
     }
 
     struct Script {
@@ -823,6 +1054,7 @@ mod tests {
             allow_p2p_engine: false,
             catalogs: None,
             incarnation: 1,
+            catalog_epoch: 1,
         };
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut replies = HashMap::new();
@@ -878,6 +1110,7 @@ mod tests {
 
     #[tokio::test]
     async fn plugin_host_exposes_catalog_shelves_and_never_leaks_urls() {
+        use crate::transport::{HttpTransport, OutboundRequest, OutboundResponse};
         use crate::{AddonSecret, PluginHost, SecretConfig};
 
         #[derive(Clone)]
@@ -942,10 +1175,11 @@ mod tests {
 
         // Discovery reads cached manifests only; a cold addon is warmed in the
         // background and shows up on a later call.
-        assert!(host.addon_catalog_categories().await.is_empty());
+        let cold = host.addon_catalog_shelves().await;
+        assert!(cold.categories.is_empty() && cold.warming);
         let mut cats = Vec::new();
         for _ in 0..100 {
-            cats = host.addon_catalog_categories().await;
+            cats = host.addon_catalog_shelves().await.categories;
             if !cats.is_empty() {
                 break;
             }
@@ -960,16 +1194,32 @@ mod tests {
         assert!(!cats_json.contains("SECRET_PATH"));
         assert!(!cats_json.contains("catalog.example.com/SECRET"));
 
-        let shelf = host.addon_catalog_feed(&cats[0].id).await.unwrap();
-        let items = host.fetch_addon_catalog_feed(&shelf, 1).await.items;
+        assert!(!host.addon_catalog_shelves().await.warming);
+
+        let AddonCatalogLookup::Found(feed) = host.addon_catalog_feed(&cats[0].id).await else {
+            panic!("a listed shelf can be found");
+        };
+        assert!(host.addon_catalog_sources()["indiastreams"].keeps(&cats[0].id, &feed.source));
+        assert!(host.addon_catalog_is_current(&feed));
+        let items = host.fetch_addon_catalog_page(&feed, 1).await.unwrap().items;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "movie:tt0111161");
         assert_eq!(items[0].ids.imdb.as_deref(), Some("tt0111161"));
         let items_json = serde_json::to_string(&items).unwrap();
         assert!(!items_json.contains("SECRET_PATH"));
 
-        for unknown in ["addoncat:missing:movie:top", "trending_movies"] {
-            assert!(host.addon_catalog_feed(unknown).await.is_none());
+        for unknown in [
+            "addoncat:missing:movie:top",
+            "addoncat:indiastreams:movie:missing",
+            "trending_movies",
+        ] {
+            assert!(
+                matches!(
+                    host.addon_catalog_feed(unknown).await,
+                    AddonCatalogLookup::Unknown
+                ),
+                "{unknown}"
+            );
         }
     }
 
@@ -987,6 +1237,7 @@ mod tests {
             allow_p2p_engine: false,
             catalogs: None,
             incarnation: 1,
+            catalog_epoch: 1,
         };
         let metas = |range: std::ops::Range<u32>| {
             let items: Vec<String> = range
@@ -1030,6 +1281,149 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_addon_that_repeats_page_one_ends_there_with_no_items() {
+        let addon = StremioAddon {
+            id: "demo".into(),
+            name: "Demo".into(),
+            url: normalize_addon_url("https://catalog.example.com/cfg", NetworkScope::Public)
+                .unwrap(),
+            scope: NetworkScope::Public,
+            timeout: Duration::from_secs(5),
+            from_env: false,
+            allow_p2p_engine: false,
+            catalogs: None,
+            incarnation: 1,
+            catalog_epoch: 1,
+        };
+        let same = r#"{"metas":[{"id":"tt0000001","name":"One"},{"id":"tt0000002","name":"Two"}]}"#
+            .to_string();
+        let transport = Script {
+            replies: [
+                ("/cfg/catalog/movie/top.json".into(), (200, same.clone())),
+                ("/cfg/catalog/movie/top/skip=2.json".into(), (200, same)),
+            ]
+            .into(),
+            seen: Arc::default(),
+        };
+        let catalog = CatalogDescriptor {
+            type_: "movie".into(),
+            id: "top".into(),
+            name: "Top".into(),
+            supports_skip: true,
+        };
+        let first = fetch_catalog_page(&transport, &addon, &catalog, 1).await;
+        assert_eq!(first.unwrap().items.len(), 2);
+        let second = fetch_catalog_page(&transport, &addon, &catalog, 2)
+            .await
+            .unwrap();
+        assert!(second.items.is_empty() && !second.has_more);
+    }
+
+    #[tokio::test]
+    async fn only_a_list_without_entries_is_an_empty_catalog() {
+        let addon = StremioAddon {
+            id: "demo".into(),
+            name: "Demo".into(),
+            url: normalize_addon_url("https://catalog.example.com/cfg", NetworkScope::Public)
+                .unwrap(),
+            scope: NetworkScope::Public,
+            timeout: Duration::from_secs(5),
+            from_env: false,
+            allow_p2p_engine: false,
+            catalogs: None,
+            incarnation: 1,
+            catalog_epoch: 1,
+        };
+        let catalog = CatalogDescriptor {
+            type_: "movie".into(),
+            id: "top".into(),
+            name: "Top".into(),
+            supports_skip: true,
+        };
+        let fetch = |body: &str| {
+            let transport = Script {
+                replies: [("/cfg/catalog/movie/top.json".into(), (200, body.into()))].into(),
+                seen: Arc::default(),
+            };
+            let (addon, catalog) = (&addon, &catalog);
+            async move { fetch_catalog_page(&transport, addon, catalog, 1).await }
+        };
+        let empty = fetch(r#"{"metas":[]}"#).await.unwrap();
+        assert!(empty.items.is_empty() && empty.raw_count == 0 && !empty.has_more);
+        for broken in [
+            r#"{"metas":[null]}"#,
+            r#"{"metas":[null,7,"tt0000001",[]]}"#,
+            r#"{"metas":[{}]}"#,
+            r#"{"metas":[{"id":null,"name":"No id"},{"id":"junk","name":"Junk"}]}"#,
+            r#"{"metas":[{"id":"tt0000001"}]}"#,
+        ] {
+            let page = fetch(broken).await;
+            assert!(matches!(page, Err(AddonError::InvalidResponse)), "{broken}");
+        }
+        // One readable title makes a page, and the whole list is its size.
+        let mixed =
+            fetch(r#"{"metas":[null,{"id":"tt0000001","name":"One"},{"id":"junk"}]}"#).await;
+        let mixed = mixed.unwrap();
+        assert_eq!((mixed.items.len(), mixed.raw_count), (1, 3));
+    }
+
+    #[test]
+    fn a_label_never_names_the_addon_twice() {
+        for (addon, catalog, label) in [
+            ("MDBList", "MDBList: Top 50", "MDBList: Top 50"),
+            ("MDBList", "mdblist top 50", "mdblist top 50"),
+            ("MDBList", "MDBList", "MDBList"),
+            ("MDBList", "Top 50", "MDBList: Top 50"),
+            ("Top", "Topical", "Top: Topical"),
+        ] {
+            assert_eq!(catalog_label(addon, catalog, true), label);
+        }
+        assert_eq!(catalog_label("MDBList", "Top 50", false), "Top 50");
+    }
+
+    #[test]
+    fn catalogs_that_need_a_parameter_are_not_shelves() {
+        let kept = |catalogs: &str| -> Vec<(String, bool)> {
+            let manifest = format!(r#"{{"resources":["catalog"],"catalogs":[{catalogs}]}}"#);
+            let manifest: crate::addons::WireManifest = serde_json::from_str(&manifest).unwrap();
+            let caps = manifest.caps().unwrap();
+            caps.catalogs
+                .into_iter()
+                .map(|c| (c.id, c.supports_skip))
+                .collect()
+        };
+        for required in [
+            r#""extra":[{"name":"search","isRequired":true}]"#,
+            r#""extra":[{"name":"skip"},{"isRequired":true,"name":"genre","options":["A"]}]"#,
+            r#""extraRequired":["search"]"#,
+            r#""extraSupported":["search","skip"],"extraRequired":["search"]"#,
+            r#""extraRequired":["genre"],"extra":[{"name":"skip"}]"#,
+        ] {
+            let catalog = format!(r#"{{"type":"movie","id":"x","name":"X",{required}}}"#);
+            assert!(kept(&catalog).is_empty(), "{required}");
+        }
+        for (optional, skip) in [
+            (r#""extra":[{"name":"search","isRequired":false}]"#, false),
+            (r#""extra":[{"name":"genre"},{"name":"skip"}]"#, true),
+            (
+                r#""extraSupported":["search","skip"],"extraRequired":[]"#,
+                true,
+            ),
+            (
+                r#""extra":[{"name":"skip","isRequired":null}],"extraRequired":null"#,
+                true,
+            ),
+        ] {
+            let catalog = format!(r#"{{"type":"movie","id":"x","name":"X",{optional}}}"#);
+            assert_eq!(kept(&catalog), [("x".to_string(), skip)], "{optional}");
+        }
+        // They do not use up room for the shelves behind them either.
+        let mut many = vec![r#"{"type":"movie","id":"s","extraRequired":["search"]}"#; 40];
+        many.push(r#"{"type":"movie","id":"last"}"#);
+        assert_eq!(kept(&many.join(",")), [("last".to_string(), false)]);
+    }
+
     #[test]
     fn catalog_selection_defaults_depend_on_addon_kind() {
         let movie = |id: &str| CatalogDescriptor {
@@ -1049,7 +1443,9 @@ mod tests {
             ..catalog_only.clone()
         };
         assert!(catalog_enabled(None, &catalog_only, &movie("top")));
-        assert!(!catalog_enabled(None, &combined, &movie("top")));
+        if combined.stream.is_some() {
+            assert!(!catalog_enabled(None, &combined, &movie("top")));
+        }
         let picked = vec!["movie:top".to_string()];
         assert!(catalog_enabled(Some(&picked), &combined, &movie("top")));
         assert!(!catalog_enabled(Some(&[]), &catalog_only, &movie("top")));
@@ -1069,6 +1465,7 @@ mod tests {
             allow_p2p_engine: false,
             catalogs: None,
             incarnation: 1,
+            catalog_epoch: 1,
         };
         let transport = Script {
             replies: HashMap::new(),

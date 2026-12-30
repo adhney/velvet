@@ -3724,6 +3724,51 @@ async fn a_named_viewers_playhead_moved_never_reaches_the_households_tvs() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The Living Room started a film by its IMDb id. Once the TMDb id is known the Den takes the
+/// lease by that, and the Living Room is told under the id it is playing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_displaced_tv_is_told_under_the_id_it_plays() {
+    const IMDB: &str = "movie:tt0133093";
+    let (base, state, dir) = server().await;
+    state.db.link_imdb_titles(true);
+    let client = reqwest::Client::new();
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    let _den = tv(&state, "tv-den", "Den");
+    let play = async |media: &str, device: &str| {
+        let body = json!({"media_id": media, "direct_url": "https://cdn.example/m.mkv", "device_id": device});
+        let (status, played) = post(&client, format!("{base}/api/v1/streams/play"), body).await;
+        assert_eq!(status, StatusCode::OK, "{played}");
+        played["playback_id"].as_str().unwrap().to_string()
+    };
+    let lr_id = play(IMDB, "tv-lr").await;
+    let playing = NowPlayingState {
+        media_id: IMDB.into(),
+        ..now_playing(4330.0, Some(&lr_id), false)
+    };
+    report(&state, &lr, "tv-lr", Some(playing), "player");
+    let imdb = velvet_db::imdb::ImdbKind::Movie;
+    let known = state.db.remember_imdb_title(imdb, "tt0133093", 603);
+    known.await.unwrap();
+
+    let den_id = play(MOVIE, "tv-den").await;
+    let moved = moved_to(&mut lr.rx, &den_id).await;
+    assert_eq!(moved["prev_playback_id"], lr_id.as_str());
+    assert_eq!(moved["media_id"], IMDB);
+
+    // A screen that is on another title by now says nothing about this one.
+    play(IMDB, "tv-lr").await;
+    let elsewhere = NowPlayingState {
+        media_id: "movie:8".into(),
+        ..now_playing(5.0, None, false)
+    };
+    report(&state, &lr, "tv-lr", Some(elsewhere), "player");
+    let den_id = play(MOVIE, "tv-den").await;
+    let moved = moved_to(&mut lr.rx, &den_id).await;
+    assert_eq!(moved["media_id"], MOVIE);
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Issue #76: Direct Play Here works with ZERO registered TVs, serves a real ranged MP4
 /// privately, fences its playhead claim on first frame, rejects TV credentials and stale
 /// stream ids, deduplicates idempotency keys, ignores undo (no source TV), and cleanly

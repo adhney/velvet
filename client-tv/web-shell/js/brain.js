@@ -356,6 +356,7 @@
       if (!extras[e]) continue;
       try {
         var parsed = JSON.parse(extras[e]);
+        if (parsed && parsed.addon_catalogs_warming === true) out.addon_catalogs_warming = true;
         if (parsed && Array.isArray(parsed.categories)) {
           pushList(parsed.categories);
         } else if (Array.isArray(parsed)) {
@@ -1579,13 +1580,27 @@
     return this.requestRaw("/api/v1/wrestling/discovery");
   };
 
+  // What every entry of a discovery catalog carries.
+  function isDiscoveryCategory(c) {
+    return !!c && [c.id, c.section, c.label].every(function (text) {
+      return typeof text === "string" && text !== "";
+    });
+  }
+
+  // The base catalog has every section, so without it, or with one that cannot
+  // be read down to its last entry, there is no catalog to show: the failure is
+  // the caller's, who keeps the shelves on screen.
   BrainClient.prototype.getMergedDiscoveryRaw = function (wrestlingEnabled) {
-    var self = this;
-    var baseP = this.getDiscoveryRaw().catch(function () { return null; });
+    var baseP = this.getDiscoveryRaw().then(function (raw) {
+      var base = JSON.parse(raw);
+      if (!base || !Array.isArray(base.categories) || !base.categories.every(isDiscoveryCategory)) {
+        throw new Error("Unreadable discovery");
+      }
+      return raw;
+    });
     var animeP = this.getAnimeDiscoveryRaw().catch(function () { return null; });
     var wrestP = wrestlingEnabled ? this.getWrestlingDiscoveryRaw().catch(function () { return null; }) : Promise.resolve(null);
     return Promise.all([baseP, animeP, wrestP]).then(function (parts) {
-      if (!parts[0] && !parts[1] && !parts[2]) throw new Error("Discovery unavailable");
       return mergeDiscoveryPayloads(parts[0], parts[1], parts[2]);
     });
   };
@@ -1606,14 +1621,15 @@
     return this.postJson("/api/v1/wrestling/settings", { enabled: !!enabled });
   };
 
-  BrainClient.prototype.getSeriesRaw = function (tmdbId) {
+  // `showId` is a TMDb id, or the `tt…` of a show no TMDb id is known for.
+  BrainClient.prototype.getSeriesRaw = function (showId) {
     var index = this._progressRead("detail");
-    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId))).then(index);
+    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(showId))).then(index);
   };
 
-  BrainClient.prototype.getSeasonRaw = function (tmdbId, season) {
+  BrainClient.prototype.getSeasonRaw = function (showId, season) {
     var index = this._progressRead("detail");
-    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId)) + "/season/" +
+    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(showId)) + "/season/" +
       encodeURIComponent(String(season))).then(index);
   };
 

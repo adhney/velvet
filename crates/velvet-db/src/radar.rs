@@ -945,7 +945,7 @@ impl VelvetDb {
     pub async fn radar_inventory_changes(&self, media_ids: &[String]) -> Result<InventoryChanges> {
         let mut keys: HashSet<_> = media_ids
             .iter()
-            .map(|id| canonical_history_key(id.trim()))
+            .flat_map(|id| self.cache.title_keys(id.trim()))
             .collect();
         let mut works = HashSet::new();
         let mut probes = HashMap::<_, Vec<&str>>::new();

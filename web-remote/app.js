@@ -109,7 +109,6 @@
   const SEND_REWIND_SECS = 5;
   const UNDO_TOAST_MS = 6000;
   const WATCH_REPORT_MS = 10000;
-  const BROWSE_RECHECK_MS = 8000; // the Brain gives an addon 6 seconds to name its shelves
   const WATCH_FORWARD_SECS = 30;
   const WATCH_BEHIND_SECS = 20;
   const CATCH_PLAN_RETRY_MS = 30000;
@@ -3444,6 +3443,21 @@
     return match ? Number(match[1]) : null;
   }
 
+  /** The `tt…` of a title an addon lists by its IMDb id only (`series:tt0944947`). */
+  function imdbIdOf(mediaId) {
+    return /^(?:series|anime|tv|show|movie):(tt\d{1,12})$/.exec(mediaId || "")?.[1] || null;
+  }
+
+  /** How the brain is asked for a show: by TMDb id, or by the only id its card has. */
+  function showIdOf(mediaId) {
+    return tmdbIdOf(mediaId) || imdbIdOf(mediaId);
+  }
+
+  /** An IMDb-only title goes on under the id the brain found for it; any other keeps its own. */
+  function resolvedMediaId(mediaId, found) {
+    return imdbIdOf(mediaId) && found && !imdbIdOf(found) ? found : mediaId;
+  }
+
   function formatEpisodeTag(season, episode) {
     const pad = (n) => String(n).padStart(2, "0");
     if (Number.isInteger(season) && Number.isInteger(episode)) return `S${pad(season)} · E${pad(episode)}`;
@@ -4624,6 +4638,7 @@
     if (!fresh) return base;
     return {
       ...base,
+      mediaId: resolvedMediaId(base.mediaId, fresh.mediaId),
       title: fresh.title !== "Untitled" ? fresh.title : base.title,
       year: fresh.year ?? base.year,
       poster: fresh.poster || base.poster,
@@ -5513,6 +5528,9 @@
         detail.item = item;
         detail.title = mergeTitle(title, item);
         renderTitleHeader(detail.title);
+        if (detail.title.mediaId !== title.mediaId) {
+          setPlayCta({ mediaId: detail.title.mediaId, season: null, episode: null, kind: "movie" }, { suffix: "" });
+        }
       } catch (error) {
         if (gen !== detail.gen || signal.aborted) return;
         if (isContentBlockedError(error)) {
@@ -5527,7 +5545,7 @@
     // numbers by cour, so S02 · E05 would land on the wrong unit there: keep
     // the TMDb seasons view whenever the link pinned an episode.
     const pinnedTmdb = detail.hint.season !== null && (detail.hint.episode !== null || detail.hint.mediaId)
-      && tmdbIdOf(detail.hint.mediaId || title.mediaId) !== null;
+      && showIdOf(detail.hint.mediaId || title.mediaId) !== null;
     if ((title.kind === "anime" || title.workId || detail.hint.workId) && !pinnedTmdb) {
       try {
         const work = await getJson(workDetailPath(), signal);
@@ -5544,23 +5562,23 @@
           return;
         }
         // No AniList spine for this show: legacy TMDb seasons still work.
-        if (!tmdbIdOf(title.mediaId) || detail.hint.workId) {
+        if (!showIdOf(title.mediaId) || detail.hint.workId) {
           showEpisodesError("Couldn’t load episodes.", () => loadTitleDetail(gen, signal));
           return;
         }
       }
     }
-    const tmdbId = tmdbIdOf(detail.hint.mediaId || title.mediaId);
-    if (!tmdbId) {
+    const showId = showIdOf(detail.hint.mediaId || title.mediaId);
+    if (!showId) {
       setText($("episodes-status"), "");
       $("title-episodes").hidden = true;
       return;
     }
     detail.mode = "series";
     try {
-      const res = await getJson(`/api/v1/series/${tmdbId}`, signal);
+      const res = await getJson(`/api/v1/series/${showId}`, signal);
       if (gen !== detail.gen) return;
-      applySeriesDetail(res, tmdbId);
+      applySeriesDetail(res);
     } catch (error) {
       if (gen !== detail.gen || signal.aborted) return;
       if (isContentBlockedError(error)) {
@@ -5570,7 +5588,12 @@
         toast(msg);
         return;
       }
-      showEpisodesError("Couldn’t load episodes.", () => loadTitleDetail(gen, signal));
+      showEpisodesError(
+        error?.code === "NO_EPISODE_LIST"
+          ? "No episode list for this show. Add a TMDb key in Setup, then try again."
+          : "Couldn’t load episodes.",
+        () => loadTitleDetail(gen, signal),
+      );
     }
   }
 
@@ -5596,9 +5619,10 @@
     );
   }
 
-  function applySeriesDetail(res, tmdbId) {
+  function applySeriesDetail(res) {
     detail.item = res?.item || null;
     detail.title = mergeTitle(detail.title, res?.item);
+    detail.hint.mediaId = resolvedMediaId(detail.hint.mediaId, cleanString(res?.item?.id));
     renderTitleHeader(detail.title);
     detail.seasons = seasonPillsFromSeries(res);
     const hintSeason = detail.hint.season;
@@ -5616,7 +5640,7 @@
       return;
     }
     const preloaded = active.season === res?.active_season && Array.isArray(res?.episodes) ? res.episodes : null;
-    selectSeason(active.key, { preloaded, tmdbId });
+    selectSeason(active.key, { preloaded });
   }
 
   function matchesHintedWork(part) {
@@ -5738,8 +5762,8 @@
       if (detail.mode === "series") {
         let episodes = preloaded;
         if (!episodes) {
-          const tmdbId = tmdbIdOf(detail.hint.mediaId || detail.title.mediaId);
-          const res = await getJson(`/api/v1/series/${tmdbId}/season/${season.season}`, signal);
+          const showId = showIdOf(detail.hint.mediaId || detail.title.mediaId);
+          const res = await getJson(`/api/v1/series/${showId}/season/${season.season}`, signal);
           episodes = Array.isArray(res?.episodes) ? res.episodes : [];
         }
         if (!stillCurrent()) return;
@@ -6747,9 +6771,9 @@
     if (!titleSheet.open || gen !== detail.gen || !detail.title || detail.mode === "movie") return;
     try {
       if (detail.mode === "series") {
-        const tmdbId = tmdbIdOf(detail.hint.mediaId || detail.title.mediaId);
-        if (!tmdbId) return;
-        const res = await getJson(`/api/v1/series/${tmdbId}`);
+        const showId = showIdOf(detail.hint.mediaId || detail.title.mediaId);
+        if (!showId) return;
+        const res = await getJson(`/api/v1/series/${showId}`);
         if (gen !== detail.gen || !titleSheet.open) return;
         showSeriesNextUp(res?.next_up);
       } else if (detail.mode === "work") {
@@ -6938,7 +6962,7 @@
     const kind = target.kind === "movie" ? "movie" : native ? "anime" : title.kind;
     const ids = item?.ids && typeof item.ids === "object" && !native
       ? item.ids
-      : { tmdb: native ? null : tmdbIdOf(target.mediaId), imdb: null, trakt: null };
+      : { tmdb: native ? null : tmdbIdOf(target.mediaId), imdb: native ? null : imdbIdOf(target.mediaId), trakt: null };
     const fields = playFields(target);
     // A native spine film resolves as itself: its own title and year (or none),
     // never the parent series' name, year or external ids.
@@ -7637,14 +7661,19 @@
     page: 0,
     hasMore: false,
     gen: 0,
-    loadGen: 0,
-    recheckGen: 0,
-    recheckTimer: 0,
     abort: null,
     savedRemovals: null,
     selection: new Map(), // section -> { groupKey, chipId }
     scrollY: 0,
+    chipsPlace: "", // section, group and chip the chip row is scrolled for
+    loads: 0,
+    settled: 0, // the last of those loads that has been answered
+    warmTimer: 0,
+    warmTries: 0,
   };
+  const ADDON_SHELF_PREFIX = "addoncat:";
+  const ADDON_WARM_RETRY_MS = 2500;
+  const ADDON_WARM_TRIES = 3;
 
   let herePreview = false;
   let hereTabExpanded = false;
@@ -7754,8 +7783,12 @@
       if (!browse.loaded) loadBrowse();
       else {
         loadContinue();
-        // Addon shelves are read in the background after a Brain start, so ask again.
-        if (browse.categories.length) loadBrowse({ recheck: true });
+        // Shelves can come and go without this page hearing of it: an addon that took long to
+        // answer, or was set up elsewhere. A load that is still under way will tell anyway.
+        if (browse.settled === browse.loads) {
+          browse.warmTries = 0;
+          loadBrowse({ quiet: true, visit: true });
+        }
       }
     } else window.scrollTo?.(0, 0);
   }
@@ -7804,47 +7837,30 @@
   });
 
   /**
-   * Anime discovery replaces the main catalog's anime shelves but keeps its
-   * addon shelves. While it is unavailable, the main catalog's shelves stand in.
+   * The brain's shelves changed (an addon or its catalogs, or a manifest that was still loading).
+   * An open Browse swaps its chips in place; otherwise the next visit loads them.
    */
-  function animeCategoriesFrom(main, anime) {
-    const legacy = Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section === "anime") : [];
-    if (!Array.isArray(anime?.categories)) return legacy;
-    const listed = new Set(anime.categories.map((c) => c?.id));
-    return [
-      ...anime.categories,
-      ...legacy.filter((c) => typeof c.id === "string" && c.id.startsWith("addoncat:") && !listed.has(c.id)),
-    ];
-  }
-
-  /** Addon shelves changed: rebuild Browse now, or on the next visit. */
   function invalidateBrowseShelves() {
+    clearTimeout(browse.warmTimer);
+    if (!browse.loaded) return;
     browse.loaded = false;
-    if (app.dataset.mode === "browse") loadBrowse();
+    browse.loads++;
+    if (app.dataset.mode === "browse") loadBrowse({ quiet: Boolean(browse.categories.length) });
   }
 
-  /** The Brain reads addon shelves in the background, so a first answer can miss some: ask once more. */
-  function recheckBrowseSoon() {
-    clearTimeout(browse.recheckTimer);
-    browse.recheckTimer = setTimeout(() => {
-      // Someone already paging a shelf keeps their place; the next visit asks again.
-      const paging = browse.page > 1 || $("browse-more").disabled;
-      if (browse.loaded && app.dataset.mode === "browse" && !paging) loadBrowse({ recheck: true });
-    }, BROWSE_RECHECK_MS);
-  }
-
-  /** Load the shelves. A `recheck` keeps the shown ones unless Discovery really changed. */
-  async function loadBrowse({ recheck = false } = {}) {
+  /**
+   * `quiet` refreshes the shelf list only: the open grid stays unless its shelf is gone. A `visit`
+   * just checks what is still good, so no answer changes nothing.
+   */
+  async function loadBrowse({ quiet = false, visit = false } = {}) {
     // Set now so a tab hop can't start a second load; reset below on failure.
     browse.loaded = true;
-    // A full load replaces whatever is in flight; a recheck only replaces an older recheck.
-    if (!recheck) browse.loadGen++;
-    const gen = browse.loadGen;
-    const recheckGen = ++browse.recheckGen;
+    clearTimeout(browse.warmTimer);
+    const load = ++browse.loads;
     const epoch = profiles.epoch;
-    const outdated = () => epoch !== profiles.epoch || gen !== browse.loadGen
-      || (recheck && recheckGen !== browse.recheckGen);
-    if (!recheck) {
+    const before = quiet ? JSON.stringify([browse.categories, browse.library]) : null;
+    if (!quiet) {
+      browse.warmTries = 0;
       loadContinue();
       setText($("browse-status"), "Gathering titles…");
     }
@@ -7856,14 +7872,30 @@
         // Never asked for while the household has Wrestling off.
         wrestling.enabled ? getJson(WRESTLING_DISCOVERY_PATH).catch(() => null) : null,
       ]);
-      if (outdated()) return;
+      if (epoch !== profiles.epoch || load !== browse.loads) return;
+      browse.settled = load;
+      if (quiet && !main) {
+        // Keep what is on screen; the next visit asks again.
+        browse.loaded = visit;
+        return;
+      }
+      if (main?.addon_catalogs_warming === true && browse.warmTries < ADDON_WARM_TRIES) {
+        browse.warmTries++;
+        browse.warmTimer = setTimeout(invalidateBrowseShelves, ADDON_WARM_RETRY_MS);
+      }
+      const animeShelves = Array.isArray(anime?.categories) ? anime.categories : [];
+      const legacyAnime = Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section === "anime") : [];
       const categories = [
         ...(Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section !== "anime" && c?.section !== "wrestling") : []),
-        ...animeCategoriesFrom(main, anime),
+        // Without a native anime catalog the legacy anime shelves stay. With one it replaces them,
+        // except an addon's own shelf that it does not list (yet).
+        ...animeShelves,
+        ...(animeShelves.length
+          ? legacyAnime.filter((c) => cleanString(c.id)?.startsWith(ADDON_SHELF_PREFIX) && !animeShelves.some((a) => a?.id === c.id))
+          : legacyAnime),
         // A flag change mid-load already (re)fetched the Wrestling shelves: keep those.
         ...(!wrestling.enabled ? [] : wrestlingGen === wrestling.gen ? wrestlingCategoriesFrom(ring) : browse.categories.filter((c) => c?.section === "wrestling")),
       ];
-      if (recheck && (!main || !anime || JSON.stringify(categories) === JSON.stringify(browse.categories))) return;
       browse.categories = categories;
       const libRaw = main?.library;
       const libEnabled = libRaw?.enabled === true;
@@ -7880,7 +7912,7 @@
         browse.section = "library";
       }
     } catch {
-      if (outdated() || recheck) return;
+      if (epoch !== profiles.epoch || load !== browse.loads) return;
       browse.categories = [];
       browse.library = { enabled: false, libraryOnly: false, sections: [] };
       const libBtn = $("browse-section-library");
@@ -7897,8 +7929,8 @@
       };
       return;
     }
-    selectSection(browse.section, { force: true });
-    if (!recheck) recheckBrowseSoon();
+    if (quiet && before === JSON.stringify([browse.categories, browse.library])) return;
+    selectSection(browse.section, { force: true, keepFeed: quiet });
   }
 
   let continueGen = 0;
@@ -7987,7 +8019,7 @@
     }
   }
 
-  function selectSection(section, { force = false, user = false } = {}) {
+  function selectSection(section, { force = false, user = false, keepFeed = false } = {}) {
     if (!BROWSE_SECTIONS[section]) return;
     if (section === "wrestling" && !wrestling.enabled) return;
     if (section === "library" && !browse.library.enabled) return;
@@ -8001,7 +8033,7 @@
     const group = groups.find((g) => g.key === remembered?.groupKey) || groups[0];
     renderShelfGroups(groups);
     if (section === "saved" && canUseRadar()) loadRadar();
-    if (group) selectGroup(group, remembered?.groupKey === group.key ? remembered.chipId : null);
+    if (group) selectGroup(group, remembered?.groupKey === group.key ? remembered.chipId : null, { keepFeed });
   }
 
   function renderShelfGroups(groups) {
@@ -8024,8 +8056,17 @@
     if (prevScrollLeft) row.scrollLeft = prevScrollLeft;
   }
 
-  function selectGroup(group, chipId = null) {
+  /** Scroll a chip to the middle of its row, without moving the page. */
+  function centerChip(row, chip) {
+    const box = row.getBoundingClientRect?.();
+    const own = chip?.getBoundingClientRect?.();
+    if (!box?.width || !own?.width) return;
+    row.scrollLeft += own.left + own.width / 2 - (box.left + box.width / 2);
+  }
+
+  function selectGroup(group, chipId = null, { keepFeed = false } = {}) {
     const sameGroup = browse.groupKey === group.key;
+    const shown = browse.selection.get(browse.section)?.chipId;
     browse.groupKey = group.key;
     for (const chip of $("shelf-groups").children) {
       const checked = chip.dataset.key === group.key;
@@ -8033,7 +8074,8 @@
       chip.tabIndex = checked ? 0 : -1;
     }
     const row = $("shelf-chips");
-    const prevChipsScrollLeft = sameGroup ? (row.scrollLeft || 0) : 0;
+    const prevChipsScrollLeft = row.scrollLeft || 0;
+    const chipLeft = (id) => [...row.children].find((chip) => chip.dataset.id === id)?.getBoundingClientRect?.().left;
     row.hidden = group.chips.length === 0;
     row.setAttribute("aria-label", group.chipsLabel || group.label);
     const active = browse.section === "library"
@@ -8047,10 +8089,14 @@
       $("browse-grid").setAttribute("aria-label", `${chipLabel || group.label} ${SECTION_NOUN[browse.section] || ""}`.trim());
     };
     labelGrid(active);
+    const prevLeft = chipLeft(active);
     row.replaceChildren(...group.chips.map((c) => {
       const chip = element("button", "chip quiet", c.label);
       chip.type = "button";
       chip.dataset.id = c.id;
+      // A long addon shelf is cut short on screen; its whole name stays within reach.
+      chip.title = c.label;
+      chip.setAttribute("aria-label", c.label);
       if (c.action) {
         // "Custom…" opens a sheet instead of choosing, so it is a button beside the radios and
         // arrow keys skip it (they would otherwise open it while moving through times).
@@ -8075,6 +8121,7 @@
         }
         try { chip.scrollIntoView?.({ inline: "center", block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" }); } catch { /* stub */ }
         browse.selection.set(browse.section, { groupKey: group.key, chipId: c.id });
+        browse.chipsPlace = `${browse.section} ${group.key} ${c.id}`;
         if (browse.section === "library") {
           browse.librarySort = c.id.endsWith(":az") ? "az" : "recent";
         }
@@ -8093,8 +8140,18 @@
       });
       return chip;
     }));
-    if (prevChipsScrollLeft) row.scrollLeft = prevChipsScrollLeft;
+    // The same shelf in a rebuilt row stays where it was on screen, whatever came or went before
+    // it. Any other is brought to the needle.
+    const place = `${browse.section} ${group.key} ${active}`;
+    if (place === browse.chipsPlace) {
+      row.scrollLeft = prevChipsScrollLeft;
+      const moved = chipLeft(active) - prevLeft;
+      if (moved) row.scrollLeft += moved;
+    } else centerChip(row, [...row.children].find((chip) => chip.dataset.id === active));
+    browse.chipsPlace = place;
     browse.selection.set(browse.section, { groupKey: group.key, chipId: active });
+    // Same shelf as before the chips were rebuilt: its titles and scroll position still stand.
+    if (keepFeed && sameGroup && shown === active) return;
     const feed = group.feed || active;
     if (feed) openShelf(feed);
     else {
@@ -8276,9 +8333,9 @@
     }),
     selectSection,
     syncBrowseSectionThumb,
+    invalidateBrowseShelves,
     wrestlingView: () => ({ enabled: wrestling.enabled, rev: wrestling.rev, known: wrestling.known }),
     browseView: () => ({ section: browse.section, loaded: browse.loaded, sections: [...new Set(browse.categories.map((c) => c.section))], shelves: browse.categories.map((c) => c.id) }),
-    invalidateBrowseShelves,
   };
 
   async function loadFeed(feed, { append = false, reconnect = false } = {}) {
@@ -9379,6 +9436,10 @@
   let addonsLocked = null;
   let addonsError = null;
   let addonsReqId = 0;
+  // Counts what this page changed about addons: a list the brain read before that is out of date.
+  let addonsRevision = 0;
+  let addonsOutdated = false;
+  const addonCatalogDom = new WeakMap();
 
   function getSlotUi(slotName) {
     let state = slotUiState.get(slotName);
@@ -10957,6 +11018,22 @@
       : `${latest.code} · ${when}. ${advice}`;
   }
 
+  // Where a catalog's shelf shows up in Browse, by the name of its tab there.
+  const ADDON_CATALOG_SECTIONS = { movies: "Movies", tv: "Series", anime: "Anime" };
+
+  /** Display-safe `[{ key, name, section, enabled }]`; anything malformed is dropped. */
+  function toAddonCatalogs(raw) {
+    const seen = new Set();
+    return (Array.isArray(raw) ? raw : []).map((c) => {
+      const key = cleanText(c?.key);
+      const section = cleanText(c?.section);
+      if (!key || !/^[\w.-]{1,64}:[\w.:-]{1,64}$/.test(key) || seen.has(key)) return null;
+      if (!Object.hasOwn(ADDON_CATALOG_SECTIONS, section)) return null;
+      seen.add(key);
+      return { key, name: cleanText(c.name) || key, section, enabled: c.enabled === true };
+    }).filter(Boolean);
+  }
+
   /** Keep only display-safe AddonInfo fields, so nothing else the brain sends can ever render. */
   function toAddonInfo(raw) {
     if (!raw || typeof raw !== "object") return null;
@@ -10973,16 +11050,9 @@
       managed_on_host: raw.managed_on_host === true || privateNetwork || fromEnv,
       playback_links: raw.playback_links === true,
       latest_link: latestAddonLink(raw.recent_plays),
-      catalogs: Array.isArray(raw.catalogs) ? raw.catalogs
-        .filter((c) => c && typeof c.key === "string")
-        .map((c) => ({
-          key: c.key,
-          name: cleanText(c.name) || c.key,
-          section: cleanText(c.section),
-          enabled: c.enabled === true,
-        })) : [],
       status: (cleanText(raw.status) || "unchecked").toLowerCase(),
       problem: cleanText(raw.problem),
+      catalogs: toAddonCatalogs(raw.catalogs),
     };
   }
 
@@ -11021,7 +11091,12 @@
   function getAddonUi(id) {
     let state = addonUiState.get(id);
     if (!state) {
-      state = { busy: null, confirmRemove: false, feedback: null, focusAction: null };
+      state = {
+        busy: null, confirmRemove: false, feedback: null, focusAction: null,
+        // Catalog picks: unfolded, the rows a folded list shows, the save under way, why one failed,
+        // and how often a check has said which catalogs there are.
+        catalogsOpen: false, catalogPeek: null, catalogSave: null, catalogError: null, catalogChecks: 0,
+      };
       addonUiState.set(id, state);
     }
     return state;
@@ -11056,7 +11131,7 @@
       ADDON_LIMIT: addonLimitMessage(),
       VALIDATION_FAILED: err?.status === 502
         ? "Couldn’t reach that addon."
-        : "That link isn’t a Stremio addon with streams.",
+        : "That link isn’t a Stremio addon Velvet can use.",
       INVALID_AIOMANAGER: "Enter a valid https:// AIOManager URL and API key.",
       AIOMANAGER_KEY_REJECTED: "AIOManager rejected that API key.",
       AIOMANAGER_UNREACHABLE: "Couldn’t reach that AIOManager server.",
@@ -11135,9 +11210,19 @@
 
   async function loadAddons() {
     const reqId = ++addonsReqId;
+    const revision = addonsRevision;
     try {
       const data = await apiJson("/api/v1/setup/addons", { timeoutMs: 12000 });
       if (reqId !== addonsReqId) return;
+      if ([...addonUiState.values()].some((ui) => ui.catalogSave)) {
+        // Whether this list has the pick being saved is anyone's guess. Ask again once it is in.
+        addonsOutdated = true;
+        return;
+      }
+      if (revision !== addonsRevision) {
+        loadAddons();
+        return;
+      }
       addonsUnsupported = false;
       addonsLocked = null;
       addonsError = null;
@@ -11188,6 +11273,8 @@
 
   async function verifyAddon(addon) {
     const ui = getAddonUi(addon.id);
+    const revision = addonsRevision;
+    const savingAtStart = Boolean(ui.catalogSave);
     ui.busy = "verifying";
     ui.confirmRemove = false;
     ui.feedback = null;
@@ -11203,9 +11290,29 @@
       const valid = res?.valid === true;
       const status = (cleanText(res?.status) || (valid ? "ok" : "invalid")).toLowerCase();
       const problem = cleanText(res?.problem);
-      // The check read the manifest, so the Brain can list this addon's catalogs now.
-      if (valid) await loadAddons();
       updateAddonLocally(addon.id, { status, problem: valid ? null : problem });
+      // An empty list is an answer too: the addon no longer has any catalogs. Only a brain that says
+      // nothing about them leaves the picks alone.
+      if (valid && Array.isArray(res?.catalogs)) {
+        const current = addonsData?.addons.find((a) => a.id === addon.id)?.catalogs || [];
+        let catalogs = toAddonCatalogs(res.catalogs);
+        ui.catalogChecks++;
+        if (ui.catalogSave) {
+          ui.catalogSave.confirmed = catalogs;
+          for (const key of ui.catalogSave.touched) {
+            if (!catalogs.some((c) => c.key === key)) ui.catalogSave.touched.delete(key);
+          }
+        }
+        if (savingAtStart || ui.catalogSave || revision !== addonsRevision) {
+          // Read around a pick that was being saved: the pick on screen is the newer one.
+          catalogs = catalogs.map((c) => ({ ...c, enabled: current.find((k) => k.key === c.key)?.enabled ?? c.enabled }));
+        }
+        addonsRevision++;
+        if (JSON.stringify(catalogs) !== JSON.stringify(current)) {
+          updateAddonLocally(addon.id, { catalogs });
+          invalidateBrowseShelves();
+        }
+      }
       const warning = cleanText(res?.warning);
       const sample = addonSampleLine(res);
       if (valid) {
@@ -11257,6 +11364,7 @@
         timeoutMs: 15000,
       });
       loadSetupStatus({ silent: true });
+      addonsRevision++;
       if (addonsData) addonsData.addons = addonsData.addons.filter((a) => a.id !== addon.id);
       invalidateBrowseShelves();
       addonUiState.delete(addon.id);
@@ -11319,7 +11427,7 @@
         invalidUrl = true;
         addonForm.feedback = {
           state: "error",
-          message: cleanText(res?.problem) || "That link isn’t a Stremio addon with streams.",
+          message: cleanText(res?.problem) || "That link isn’t a Stremio addon Velvet can use.",
           hint: warning,
         };
         haptic(18);
@@ -11370,6 +11478,7 @@
       const res = await apiJson("/api/v1/setup/addons", { method: "POST", body, timeoutMs: 30000 });
       // The brain has the link now; scrub it from the page right away.
       clearAddonFormInputs();
+      addonsRevision++;
       loadSetupStatus({ silent: true, afterAddonSave: true });
       invalidateBrowseShelves();
       if (gen !== addonForm.gen) return;
@@ -11569,7 +11678,7 @@
       element(
         "p",
         "slot-desc",
-        "Fetches your stream, subtitle, and catalog addons once so you can pick what to import. Your API key is never stored on your Brain.",
+        "Fetches your stream, subtitle and catalog addons once so you can pick what to import. Your API key is never stored on your Brain.",
       ),
       buildHostCommandLine(
         "For a self-hosted LAN AIOManager, run ",
@@ -11771,7 +11880,7 @@
   function aioSkipReasonText(item) {
     switch (item.skip_reason) {
       case "unsupported_resources":
-        return "Metadata only (Velvet uses stream, subtitle, and catalog addons)";
+        return "Metadata only (Velvet uses stream, subtitle and catalog addons)";
       case "already_configured":
         return item.existing_addon_id
           ? `Already in Velvet as “${item.existing_addon_id}”`
@@ -11889,6 +11998,8 @@
         body: { import_id: preview.import_id, keys, validate: true, persist: true },
         timeoutMs: 40000,
       });
+      addonsRevision++;
+      invalidateBrowseShelves();
       if (gen !== aioImport.gen) return;
       const results = Array.isArray(res?.results) ? res.results : [];
       if (Array.isArray(res?.addons) && addonsData) {
@@ -11910,7 +12021,6 @@
       aioImport.busy = null;
       if (aioImport.results.imported_count > 0) {
         loadSetupStatus({ silent: true, afterAddonSave: true });
-        invalidateBrowseShelves();
         haptic(14);
         toast(
           aioImport.results.failed_count > 0
@@ -11985,7 +12095,7 @@
         dom.list.replaceChildren();
         if (!importable.length) {
           dom.list.append(
-            element("li", "slot-desc", "No new stream, subtitle, or catalog addons found to import from this AIOManager account."),
+            element("li", "slot-desc", "No new stream, subtitle, or catalog addons found."),
           );
         } else {
           for (const item of importable) {
@@ -12013,6 +12123,9 @@
             if (!item.enabled) head.append(element("span", "slot-tag", "Disabled"));
             body.append(head);
             if (item.origin) body.append(element("span", "slot-desc addon-origin", item.origin));
+            if (item.has_catalogs && !item.has_streams && !item.has_subtitles) {
+              body.append(element("span", "aio-import-note", "Adds shelves to Browse only. Unselected by default."));
+            }
             if (item.similar_existing_id) {
               body.append(
                 element(
@@ -12275,8 +12388,13 @@
   function populateAddonCard(card, addon) {
     const ui = getAddonUi(addon.id);
     // Background refreshes leave an unchanged card alone, so focus and screen-reader position hold.
-    const signature = JSON.stringify([addon, ui.busy, ui.confirmRemove, ui.feedback]);
-    if (addonCardSignatures.get(card) === signature) return;
+    // Ticking a catalog leaves it alone too: only the pick below changes.
+    const listed = addon.catalogs.map((c) => [c.key, c.name, c.section]);
+    const signature = JSON.stringify([{ ...addon, catalogs: listed }, ui.busy, ui.confirmRemove, ui.feedback]);
+    if (addonCardSignatures.get(card) === signature) {
+      syncAddonCatalogs(card, addon);
+      return;
+    }
     addonCardSignatures.set(card, signature);
     const active = document.activeElement;
     if (card.contains(active) && active.dataset.action) ui.focusAction = active.dataset.action;
@@ -12310,28 +12428,11 @@
       );
     }
 
-    if (Array.isArray(addon.catalogs) && addon.catalogs.length) {
-      const picks = element("fieldset", "addon-catalogs");
-      picks.append(element("legend", "slot-desc", "Catalogs on Lists"));
-      for (const catalog of addon.catalogs) {
-        const row = element("label", "profile-library-item");
-        const box = element("input", "source-checkbox");
-        box.type = "checkbox";
-        box.checked = Boolean(catalog.enabled);
-        box.disabled = Boolean(managed || ui.busy);
-        box.dataset.action = `catalog:${catalog.key}`;
-        box.addEventListener("change", () => {
-          haptic(6);
-          const keys = addon.catalogs
-            .filter((c) => (c.key === catalog.key ? box.checked : c.enabled))
-            .map((c) => c.key);
-          saveAddonCatalogs(addon, keys);
-        });
-        const section = { movies: "Movies", tv: "TV", anime: "Anime" }[catalog.section] || catalog.section;
-        row.append(box, element("span", "", catalog.name), element("span", "profile-library-meta", section));
-        picks.append(row);
-      }
-      card.append(picks);
+    if (addon.catalogs.length) {
+      card.append(buildAddonCatalogs(card, addon));
+      syncAddonCatalogs(card, addon);
+    } else {
+      addonCatalogDom.delete(card);
     }
 
     const actions = element("div", "action-row");
@@ -12389,25 +12490,179 @@
     restoreAddonFocus(card, ui);
   }
 
-  async function saveAddonCatalogs(addon, keys) {
+  // A longer list folds to the catalogs that are on, so one addon never fills the screen.
+  const ADDON_CATALOGS_FOLDED = 6;
+
+  /** What a folded list shows: the first catalogs that are on, or a few to start from. */
+  function foldedCatalogs(catalogs) {
+    const on = catalogs.filter((c) => c.enabled);
+    return new Set((on.length ? on.slice(0, ADDON_CATALOGS_FOLDED) : catalogs.slice(0, 3)).map((c) => c.key));
+  }
+
+  /** The catalog checkboxes of a card, grouped like Browse. syncAddonCatalogs() fills in their state. */
+  function buildAddonCatalogs(card, addon) {
     const ui = getAddonUi(addon.id);
-    if (ui.busy) return;
-    ui.busy = "catalogs";
-    ui.feedback = null;
-    rerenderAddonCard(addon.id);
-    try {
-      await apiJson("/api/v1/setup/addons", {
-        method: "POST",
-        body: { id: addon.id, catalogs: keys, validate: false },
-        timeoutMs: 15000,
+    const keys = new Set(addon.catalogs.map((c) => c.key));
+    if (ui.catalogPeek && ![...ui.catalogPeek].every((key) => keys.has(key))) ui.catalogPeek = null;
+
+    const node = element("fieldset", "addon-catalogs");
+    const legend = element("legend", "addon-catalogs-legend");
+    const count = element("span", "addon-catalogs-count");
+    legend.append(element("span", "", "Catalogs on Lists"), count);
+    const error = element("div", "addon-catalogs-error");
+    node.append(legend, error);
+
+    const rows = new Map();
+    const groups = [];
+    for (const [section, label] of Object.entries(ADDON_CATALOG_SECTIONS)) {
+      const catalogs = addon.catalogs.filter((c) => c.section === section);
+      if (!catalogs.length) continue;
+      const group = element("div", "addon-catalogs-group");
+      const heading = element("h5", "addon-catalogs-heading", label);
+      heading.id = `addon-${addon.id}-${section}`;
+      group.setAttribute("role", "group");
+      group.setAttribute("aria-labelledby", heading.id);
+      group.append(heading);
+      for (const catalog of catalogs) {
+        const row = element("label", "profile-library-item");
+        const box = element("input", "source-checkbox");
+        box.type = "checkbox";
+        box.dataset.action = `catalog:${catalog.key}`;
+        box.addEventListener("change", () => {
+          haptic(6);
+          setAddonCatalog(addon.id, catalog.key, box.checked);
+        });
+        const name = element("span", "addon-catalog-name", catalog.name);
+        name.title = catalog.name;
+        const saving = element("span", "spinner addon-catalog-saving");
+        saving.setAttribute("aria-hidden", "true");
+        row.append(box, name, saving);
+        group.append(row);
+        rows.set(catalog.key, { row, box });
+      }
+      groups.push({ group, keys: catalogs.map((c) => c.key) });
+      node.append(group);
+    }
+
+    let toggle = null;
+    if (addon.catalogs.length > ADDON_CATALOGS_FOLDED) {
+      toggle = element("button", "subtle-toggle addon-catalogs-toggle");
+      toggle.type = "button";
+      toggle.dataset.action = "catalogs-toggle";
+      toggle.addEventListener("click", () => {
+        haptic(6);
+        const state = getAddonUi(addon.id);
+        state.catalogsOpen = !state.catalogsOpen;
+        // Folding again shows what is on by now.
+        state.catalogPeek = null;
+        rerenderAddonCard(addon.id);
+        if (!state.catalogsOpen) toggle.scrollIntoView?.({ block: "nearest" });
       });
-      invalidateBrowseShelves();
-      await loadAddons();
-    } catch (err) {
-      if (!requestSetupUnlock(err)) ui.feedback = addonErrorFeedback(err, "Couldn’t save the catalog choices.");
-    } finally {
-      ui.busy = null;
-      rerenderAddonCard(addon.id);
+      node.append(toggle);
+    }
+    addonCatalogDom.set(card, { node, count, error, errorFor: null, rows, groups, toggle });
+    return node;
+  }
+
+  /** Bring the checkboxes in line with the pick, in place: no row is rebuilt or loses focus. */
+  function syncAddonCatalogs(card, addon) {
+    const dom = addonCatalogDom.get(card);
+    if (!dom) return;
+    const ui = getAddonUi(addon.id);
+    const save = ui.catalogSave;
+    if (!ui.catalogPeek) ui.catalogPeek = foldedCatalogs(addon.catalogs);
+    const open = !dom.toggle || ui.catalogsOpen;
+    setAttr(dom.node, "aria-busy", String(Boolean(save)));
+    setText(dom.count, `${addon.catalogs.filter((c) => c.enabled).length} of ${addon.catalogs.length}`);
+    for (const catalog of addon.catalogs) {
+      const { row, box } = dom.rows.get(catalog.key);
+      box.checked = catalog.enabled;
+      // Saving never locks a box: the next tick is simply sent after this one.
+      box.disabled = Boolean(addon.managed_on_host || ui.busy);
+      row.className = addon.managed_on_host ? "profile-library-item is-disabled" : "profile-library-item";
+      row.dataset.saving = String(Boolean(save && (save.sent.has(catalog.key) || save.touched.has(catalog.key))));
+      row.hidden = !open && !ui.catalogPeek.has(catalog.key);
+    }
+    for (const { group, keys } of dom.groups) group.hidden = keys.every((key) => dom.rows.get(key).row.hidden);
+    if (dom.toggle) {
+      setText(dom.toggle, open ? "Show fewer" : `Show all ${addon.catalogs.length} catalogs`);
+      setAttr(dom.toggle, "aria-expanded", String(open));
+    }
+    if (dom.errorFor !== ui.catalogError) {
+      const next = buildFeedbackNode(ui.catalogError, `addon-${addon.id}-catalogs`);
+      dom.error.replaceChildren(...(next ? [next] : []));
+      dom.errorFor = ui.catalogError;
+    }
+  }
+
+  /**
+   * A tick shows at once and is saved behind it. While a save is on its way further ticks only
+   * change the pick; the whole latest pick then goes out as one more save.
+   */
+  function setAddonCatalog(id, key, on) {
+    const addon = addonsData?.addons.find((a) => a.id === id);
+    if (!addon) return;
+    const ui = getAddonUi(id);
+    addonsRevision++;
+    ui.catalogError = null;
+    const save = ui.catalogSave ||= { confirmed: addon.catalogs, sent: new Set(), touched: new Set(), running: false };
+    save.touched.add(key);
+    updateAddonLocally(id, { catalogs: addon.catalogs.map((c) => (c.key === key ? { ...c, enabled: on } : c)) });
+    rerenderAddonCard(id);
+    if (!save.running) saveAddonCatalogs(id, ui);
+  }
+
+  async function saveAddonCatalogs(id, ui) {
+    const save = ui.catalogSave;
+    const pick = () => addonsData?.addons.find((a) => a.id === id)?.catalogs;
+    save.running = true;
+    let saved = false;
+    let failure = null;
+    while (save.touched.size && pick()) {
+      const sent = pick();
+      const checks = ui.catalogChecks;
+      save.sent = save.touched;
+      save.touched = new Set();
+      failure = null;
+      try {
+        const res = await apiJson("/api/v1/setup/addons", {
+          method: "POST",
+          body: { id, catalogs: sent.filter((c) => c.enabled).map((c) => c.key), validate: false },
+          timeoutMs: 15000,
+        });
+        if (checks === ui.catalogChecks) {
+          const answer = toAddonCatalogs(res?.addon?.catalogs);
+          save.confirmed = answer.length ? answer : sent;
+        } else {
+          // A check has listed the catalogs since this was sent: only the pick is news.
+          save.confirmed = save.confirmed.map((c) => ({ ...c, enabled: sent.find((k) => k.key === c.key)?.enabled ?? c.enabled }));
+        }
+        saved = true;
+      } catch (err) {
+        failure = err;
+        // A brain that said no says no again; anything else may work with the next pick.
+        if (err?.status >= 400 && err.status < 500) break;
+      }
+    }
+    ui.catalogSave = null;
+    addonsRevision++;
+    if (saved) invalidateBrowseShelves();
+    if (!pick()) return; // removed meanwhile
+    // What the brain last confirmed: after a refusal, that un-ticks the box again.
+    updateAddonLocally(id, { catalogs: save.confirmed });
+    if (failure && !requestSetupUnlock(failure)) {
+      ui.catalogError = addonErrorFeedback(failure, "Couldn’t save your catalog choices.");
+      haptic(18);
+    }
+    rerenderAddonCard(id);
+    if (ui.catalogError) {
+      // The box that was ticked can be far below the message, so say it where the viewer is too.
+      addonCatalogDom.get(addonCardNodes.get(id))?.error.scrollIntoView?.({ block: "nearest" });
+      toast(ui.catalogError.message);
+    }
+    if (addonsOutdated || failure?.code === "ADDON_NOT_FOUND" || failure?.code === "ADDON_MANAGED_ON_HOST") {
+      addonsOutdated = false;
+      loadAddons();
     }
   }
 
@@ -22545,6 +22800,7 @@
       computeEssentials,
       openSetupSheet,
       setActiveSetupTab,
+      loadAddons,
       loadSetupStatus,
       loadPairing,
       openPairing,

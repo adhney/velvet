@@ -16,6 +16,7 @@ pub(crate) mod fs_acl;
 pub mod household;
 pub mod http;
 mod identity;
+mod imdb;
 pub(crate) mod lan;
 pub mod lan_ignition;
 pub mod lenses;
@@ -97,7 +98,8 @@ use velvet_proto::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TmdbFetchError {
-    RateLimited,
+    /// How long TMDb asked to be left alone, if it said so in seconds.
+    RateLimited(Option<Duration>),
     AuthFailed,
     Transient(String),
 }
@@ -105,7 +107,7 @@ pub(crate) enum TmdbFetchError {
 impl std::fmt::Display for TmdbFetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::RateLimited => f.write_str("TMDb returned HTTP 429 Too Many Requests"),
+            Self::RateLimited(_) => f.write_str("TMDb returned HTTP 429 Too Many Requests"),
             Self::AuthFailed => f.write_str("TMDb API key is required or rejected"),
             Self::Transient(msg) => f.write_str(msg),
         }
@@ -237,6 +239,11 @@ pub struct BrainState {
     /// Deserialized feed pages by `brain_kv` key with their `updated_at`, so
     /// warm feed requests skip the KV read + JSON parse.
     feed_pages: Mutex<HashMap<String, MemoFeedPage>>,
+    /// Deletions of durable addon-catalog pages that have not finished yet.
+    addon_feed_prunes: Arc<std::sync::atomic::AtomicUsize>,
+    addon_feed_writes: series::AddonFeedWrites,
+    /// Shared by every background lookup of IMDb-only titles.
+    imdb_lookups: imdb::LookupBudget,
     /// Canonical web-remote root (resolved lazily until the dir exists).
     remote_root: RwLock<Option<PathBuf>>,
     /// In-memory `/remote` static assets by sanitized relative path.
@@ -766,6 +773,7 @@ impl BrainState {
                 None
             };
         let segments = segments::SegmentService::new(&config.data_dir)?;
+        db.link_imdb_titles(secret_for_slot("tmdb", &secrets).is_some());
         Ok(Self {
             wrestling_enabled: AtomicBool::new(wrestling_enabled),
             wrestling_write: tokio::sync::Mutex::new(()),
@@ -848,6 +856,9 @@ impl BrainState {
             tailscale_dns_name: RwLock::new(None),
             catalog_warm: AtomicBool::new(false),
             feed_pages: Mutex::new(HashMap::new()),
+            addon_feed_prunes: Arc::default(),
+            addon_feed_writes: Default::default(),
+            imdb_lookups: Default::default(),
             remote_root: RwLock::new(remote_root),
             remote_assets: Mutex::new(HashMap::new()),
             lens_payloads: Default::default(),
@@ -1133,8 +1144,23 @@ impl BrainState {
         memo.insert(key.to_string(), (page, updated_at));
     }
 
+    pub(crate) fn forget_feed_page(&self, key: &str) {
+        self.feed_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
+    /// Whether `brain_kv` may still hold catalog pages of an addon
+    /// configuration that is gone.
+    pub(crate) fn addon_feed_prune_pending(&self) -> bool {
+        self.addon_feed_prunes.load(Ordering::Acquire) > 0
+    }
+
     /// Run one bounded DB TTL prune and on-disk artwork cache LRU eviction pass.
     pub async fn run_housekeeping_once(&self) {
+        // Addons edited while the brain was off, or while a page was loading.
+        self.forget_dead_addon_feed_pages();
         match self
             .db
             .run_housekeeping(chrono::Utc::now(), velvet_db::HousekeepingPolicy::default())
@@ -1239,6 +1265,12 @@ impl BrainState {
         if let Err(err) = spawned {
             tracing::warn!(error = %err, "failed to start artwork maintenance");
         }
+        // Discovery only reads cached addon manifests: fetch them now, so the
+        // first TV to reconnect after a restart already gets their shelves.
+        let warm_state = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = warm_state.plugins.addon_catalog_shelves().await;
+        });
         let backfill_state = Arc::clone(self);
         tokio::spawn(async move {
             tokio::time::sleep(ARTWORK_BACKFILL_DELAY).await;
@@ -1256,6 +1288,35 @@ impl BrainState {
         });
     }
 
+    /// Forget the cached catalog pages of addons that were removed or
+    /// re-pointed, and of shelves that were switched off: in memory now, in
+    /// the database right after.
+    fn forget_dead_addon_feed_pages(&self) {
+        let sources = self.plugins.addon_catalog_sources();
+        self.feed_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| series::feed_page_is_live(key, &sources));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            struct Pending(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for Pending {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            self.addon_feed_prunes.fetch_add(1, Ordering::AcqRel);
+            let pending = Pending(self.addon_feed_prunes.clone());
+            let db = self.db.clone();
+            let prune = self.addon_feed_writes.prune(sources);
+            handle.spawn(async move {
+                let _pending = pending;
+                if let Err(err) = prune.run(&db).await {
+                    tracing::debug!(error = %err, "failed to clear replaced addon catalog pages");
+                }
+            });
+        }
+    }
+
     /// Clear in-memory and durable cached feed pages so TVs fetch fresh artwork
     /// paths after self-heal rewrites dead catalog artwork references.
     pub(crate) async fn invalidate_feed_page_caches(&self) {
@@ -1267,28 +1328,6 @@ impl BrainState {
         if let Err(err) = self.db.kv_delete_prefix(&prefix).await {
             tracing::debug!(error = %err, "failed to clear cached feed pages after artwork repair");
         }
-    }
-
-    /// Drop the cached catalog pages of addons that were removed or changed.
-    fn forget_addon_feed_pages(&self, addon_ids: impl Iterator<Item = String>) {
-        let prefixes: Vec<String> = addon_ids
-            .map(|id| series::addon_feed_page_prefix(&id))
-            .collect();
-        self.feed_pages
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|key, _| !prefixes.iter().any(|prefix| key.starts_with(prefix)));
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let db = self.db.clone();
-        handle.spawn(async move {
-            for prefix in prefixes {
-                if let Err(err) = db.kv_delete_prefix(&prefix).await {
-                    tracing::debug!(error = %err, "failed to clear cached addon catalog pages");
-                }
-            }
-        });
     }
 
     /// One-time resumable background self-heal for legacy catalog rows whose
@@ -2026,21 +2065,21 @@ impl BrainState {
     fn publish_secrets(&self, secrets: SecretConfig) {
         let mut current = self.secrets.write().unwrap_or_else(|e| e.into_inner());
         let addons_before = self.plugins.addon_incarnations();
+        let shelves_before = self.plugins.addon_catalog_epochs();
+        self.db
+            .link_imdb_titles(secret_for_slot("tmdb", &secrets).is_some());
         self.plugins.update_secrets(secrets.clone());
         // An addon that was removed, re-pointed or re-scoped took its
         // tickets with it. The ranked results the brain remembers for a
         // title still list them, for two minutes: a search would hand out
         // candidates that can only answer "expired". They are dropped, and
         // a search that is gathering right now gathers again.
-        let addons_after = self.plugins.addon_incarnations();
-        if addons_after != addons_before {
+        if self.plugins.addon_incarnations() != addons_before {
             self.prefetch.clear_resolve_cache();
-            self.forget_addon_feed_pages(
-                addons_before
-                    .into_iter()
-                    .filter(|addon| !addons_after.contains(addon))
-                    .map(|(id, _)| id),
-            );
+        }
+        // So are the shelves browsed from it, and those just switched off.
+        if self.plugins.addon_catalog_epochs() != shelves_before {
+            self.forget_dead_addon_feed_pages();
         }
         let invalidated = self.adapters.replace_configs(&secrets.adapters);
         if !invalidated.is_empty()
@@ -3510,7 +3549,13 @@ impl BrainState {
         let status = response.status();
         if !status.is_success() {
             return Err(match status {
-                reqwest::StatusCode::TOO_MANY_REQUESTS => TmdbFetchError::RateLimited,
+                reqwest::StatusCode::TOO_MANY_REQUESTS => TmdbFetchError::RateLimited(
+                    response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+                        .map(Duration::from_secs),
+                ),
                 reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
                     TmdbFetchError::AuthFailed
                 }
@@ -5301,6 +5346,13 @@ impl BrainState {
         &self,
         media_id: &str,
     ) -> (Option<String>, Option<u64>) {
+        if let Some((_, imdb)) = imdb::parse_media_id(media_id) {
+            let known = imdb::known_media_id(self, media_id).await;
+            return (
+                Some(imdb.to_owned()),
+                known.as_deref().and_then(parse_tmdb_id),
+            );
+        }
         let tmdb_from_id = parse_tmdb_id(media_id);
         let mut lookup_ids = vec![media_id.to_owned()];
         if let Some(rest) = media_id.strip_prefix("anime:") {
@@ -5766,7 +5818,11 @@ impl BrainState {
         })
     }
 
-    pub async fn upsert_progress(&self, progress: WatchProgress) -> Result<()> {
+    pub async fn upsert_progress(&self, mut progress: WatchProgress) -> Result<()> {
+        // Played from an IMDb-only card: the title keeps one history.
+        if let Some(id) = imdb::known_media_id(self, &progress.media_id).await {
+            progress.media_id = id;
+        }
         if let Some((tmdb_id, season)) = series::progress_series_season(&progress)
             && !self.air_ledger_covers(tmdb_id, season)
         {
@@ -5781,6 +5837,10 @@ impl BrainState {
     pub async fn remove_history(&self, media_id: &str) -> Result<HistoryRemoveResponse> {
         let response = self.db.remove_history(media_id).await?;
         self.hub.broadcast_history_removed(media_id);
+        // Screens may hold the same title under its TMDb id.
+        if let Some(id) = imdb::known_media_id(self, media_id).await {
+            self.hub.broadcast_history_removed(&id);
+        }
         Ok(response)
     }
 

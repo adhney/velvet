@@ -375,7 +375,7 @@ user. For Docker, that's `docker compose exec velvet velvet addon …`.
 - `--allow-p2p-engine` opts into the addon's own torrent engine. Only the host can grant this,
   and it makes the addon read-only over HTTP. For Usenet, leave it off and keep the torrent
   engine disabled on the AIOStreams server. See the [setup guide](for-users/AIOSTREAMS.md).
-- `import aiomanager` pulls a one-time snapshot from an AIOManager Hydra endpoint (`GET /hydra/addons`), skips meta-only, catalog-only and duplicate entries, validates manifests concurrently (unless `--no-validate`), and saves compatible stream/subtitle addons atomically in one `secrets.toml` write without storing the AIOManager API key. Add a catalog-only addon with `addon add`, or tick it in the Phone Remote import. The API key is read only from stdin (hidden prompt on a TTY, never argv). `--dry-run` prints the display-safe preview without modifying `secrets.toml`. With `--allow-private-network`, public addons still save without the LAN flag so they stay editable from the phone remote; only addons that target plain `http` or private hosts are marked host-managed.
+- `import aiomanager` pulls a one-time snapshot from an AIOManager Hydra endpoint (`GET /hydra/addons`), skips meta-only, catalog-only and duplicate entries (add a catalog-only addon with `addon add`), validates manifests concurrently (unless `--no-validate`), and saves compatible stream/subtitle addons atomically in one `secrets.toml` write without storing the AIOManager API key. The API key is read only from stdin (hidden prompt on a TTY, never argv). `--dry-run` prints the display-safe preview without modifying `secrets.toml`. With `--allow-private-network`, public addons still save without the LAN flag so they stay editable from the phone remote; only addons that target plain `http` or private hosts are marked host-managed.
 - `remove` deletes the addon's entry from `secrets.toml`.
 
 After writing the file, the CLI asks the running local brain to reload (`POST /api/v1/admin/reload`).
@@ -811,11 +811,11 @@ user asked to remove don't involve the URL.
   "managed_on_host": false,            // environment, host-only grants or a malformed entry
   "timeout_ms": 5000,
   "playback_links": true,              // optional hint for setup readiness
-  "catalogs": [                        // omitted until the manifest is read, or when it has none
-    { "key": "movie:top", "name": "Top Movies", "section": "movies", "enabled": true }
-  ],
   "status": "unchecked",               // same values as slots[].status
-  "problem": "…"                       // optional; fixed text, never the URL
+  "problem": "…",                      // optional; fixed text, never the URL
+  "catalogs": [                        // optional; catalog shelves and whether Lists shows them
+    { "key": "movie:top", "name": "Top", "section": "movies", "enabled": true }
+  ]
 }
 ```
 
@@ -827,8 +827,8 @@ user asked to remove don't involve the URL.
   of the manifest's name), suffixed `-2`, `-3`, … when taken or reserved, so adding a second
   "AIOStreams" never replaces the first one's URL. A URL sent over HTTP is always public scope (https,
   public host). LAN addons are set up on the brain host only.
-- `catalogs` lists the `key`s to show under Lists and replaces the stored choice; `[]` shows none. Without
-  it the choice is kept, unless `url` changes, which returns to the default.
+- **Pick catalogs:** `{ "id": "aiostreams", "catalogs": ["movie:top"], "validate": false }` replaces the shelves shown
+  under Lists; `[]` shows none. Without `catalogs` the pick is kept, unless `url` changes to another addon.
 - **Remove:** `{ "id": "aiostreams", "clear": true }`.
 - `persist: false` keeps the change in memory (until the next restart or reload) instead of writing
   `secrets.toml`.

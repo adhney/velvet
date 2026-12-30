@@ -534,8 +534,9 @@ When the viewer may use at least one local library or enabled media server, the 
 starts with whichever of the `library:movies`, `library:tv` and `library:anime` categories apply, and is sent with
 `Cache-Control: private, no-store`. Otherwise `library` is absent.
 
-A viewer who may use external sources also gets the enabled catalogs of Stremio addons as `addoncat:*` categories with
-`group: "list"`. A catalog with addons configured is `private, no-store` too.
+Enabled catalogs of custom Stremio addons follow as `addoncat:*` categories in the `list` group, for viewers allowed
+external sources only. With any addon configured the catalog is also `private, no-store`. `addon_catalogs_warming`
+means an addon has not answered yet, so its categories may be missing: ask again in a few seconds.
 
 - **Auth:** Household.
 - **Query:** the `LensParams` fields, listed under [`POST /api/v1/discovery`](#post-apiv1discovery).
@@ -544,7 +545,7 @@ A viewer who may use external sources also gets the enabled catalogs of Stremio 
 
   ```ts
   // DiscoveryCatalog
-  { categories: DiscoveryCategory[], library?: LibraryDiscoverySummary }
+  { categories: DiscoveryCategory[], library?: LibraryDiscoverySummary, addon_catalogs_warming?: boolean }
   // LibraryDiscoverySummary
   { enabled: boolean, library_only?: boolean, sections?: ("movies" | "tv" | "anime")[] }
   ```
@@ -602,8 +603,9 @@ sending `next_cursor` back as `cursor`.
 ### `GET /api/v1/anime/discovery`
 
 **Anime seasons, genres, studios and lists.** Starts with a `library:anime` category when the viewer's own library
-covers anime, and ends with the viewer's anime `addoncat:*` shelves, unless the catalog is empty. While any local
-library, media server or Stremio addon is enabled, a catalog with categories is `Cache-Control: private, no-store`.
+covers anime, and ends with the anime `addoncat:*` categories of `GET /api/v1/discovery`, unless the catalog is
+empty. While any local library, media server or custom addon is enabled, a catalog with categories is
+`Cache-Control: private, no-store`.
 
 - **Auth:** Household.
 - **Returns:** `200` `AnimeDiscoveryCatalog`.
@@ -621,10 +623,13 @@ library, media server or Stremio addon is enabled, a catalog with categories is 
 `library:*` feeds list the viewer's own local and media-server titles, most recently added first unless `:az` or
 `sort` says otherwise. They are read live on every request and sent with `Cache-Control: private, no-store`.
 
-`addoncat:<addon_id>:<type>:<catalog_id>` feeds list one catalog of a Stremio addon, in the addon's order. The ID is at
-most 96 bytes; longer ones are never offered. A viewer who may not use external sources gets an empty page, and the
-addon is not contacted. An addon that doesn't answer gives the last cached page, or an empty one. Artwork is always a
-Brain path, never the addon's own URL. Replies are `Cache-Control: private, no-store`.
+`addoncat:<addon_id>:<type>:<catalog>` feeds are catalogs of custom Stremio addons. Treat the ID as opaque: it is at
+most 96 bytes, and `<catalog>` is a digest when the addon's own catalog ID would not fit. They are `private, no-store`
+too. While an addon or its manifest is unreachable, its last good page is served, or an empty one if there is none; a
+catalog the addon says is empty is shown as empty. A page past its lifetime is served once more while it refreshes.
+Artwork is always a Brain path, never the addon's own URL. Any `addoncat:*` feed is empty for a viewer who is not
+allowed external sources. Titles an addon lists by IMDb ID get `series:<tmdb>` and `movie:<tmdb>` IDs once the Brain
+knows them, and are `series:tt…` and `movie:tt…` until then.
 
 - **Auth:** Household.
 - **Query:**
@@ -633,8 +638,8 @@ Brain path, never the addon's own URL. Replies are `Cache-Control: private, no-s
   - `sort` (string): `recent` or `az`. Overrides the order in a `library:*` feed ID. Other feeds ignore it.
 - **Returns:** `200` `FeedPageResponse`.
 - **Errors:**
-  - `400` Unknown studio or network shelf, an unknown `library:*` feed or `sort`, or an `addoncat:*` feed no
-    configured addon serves.
+  - `400` Unknown studio or network shelf, an unknown `library:*` feed or `sort`, or an `addoncat:*` feed whose addon
+    is not configured, no longer lists that catalog, or has it switched off.
   - `404` Unknown wrestling feed, or the wrestling section is off.
   - `502` `UPSTREAM_ERROR`: the catalog provider failed.
 
@@ -864,6 +869,11 @@ Movies, series, anime works, episodes, connections, reception and artwork.
 **Series detail with seasons and the active season's episodes.** Accepts
 [speculative requests](#speculative-requests).
 
+`{tmdb_id}` may also be an IMDb ID (`tt…`), for a `series:tt…` card. The Brain finds the show's TMDb ID, answers under
+it (`item.id` is `series:<tmdb>`) and keeps the ID that was asked for in `item.ids.imdb`. Without a TMDb key, or for a
+show TMDb does not know, `item.id` stays `series:tt…` and the episodes are Cinemeta's. `/api/v1/media/movie:tt…`
+answers under the TMDb ID in the same way.
+
 - **Auth:** Household.
 - **Returns:** `200` `SeriesDetailResponse`. Series detail; `204` speculative request declined
   (`X-Velvet-Prefetch: 1` only).
@@ -877,11 +887,13 @@ Movies, series, anime works, episodes, connections, reception and artwork.
 
 - **Errors:**
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title.
+  - `404` `NO_EPISODE_LIST`: nothing lists the episodes of this IMDb-only show.
   - `502` `UPSTREAM_ERROR`.
 
 ### `GET /api/v1/series/{tmdb_id}/season/{season}`
 
-**Episodes of one season.** Season `0` is specials.
+**Episodes of one season.** Season `0` is specials. `{tmdb_id}` may be an IMDb ID, as above; `tmdb_id` in the reply is
+`0` while the show has none.
 
 - **Auth:** Household.
 - **Returns:** `200` `SeasonEpisodesResponse`.
@@ -892,6 +904,7 @@ Movies, series, anime works, episodes, connections, reception and artwork.
 
 - **Errors:**
   - `403` `CONTENT_BLOCKED`: the active profile can't see this title.
+  - `404` `NO_EPISODE_LIST`: nothing lists this season of an IMDb-only show.
   - `502` `UPSTREAM_ERROR`.
 
 ### `GET /api/v1/series/{tmdb_id}/season/{season}/episode/{episode}/segments`
@@ -2885,8 +2898,13 @@ are never returned.
 ### `POST /api/v1/setup/addons`
 
 **Add, update or remove an addon.** Omit `id` to add. `clear: true` with only `id` removes. HTTP setup accepts
-public HTTPS addons; add LAN addons on the Brain host. `timeout_ms` is 500 to 15000. `catalogs` holds the
-`<type>:<catalog_id>` keys to show under Lists. It replaces the stored selection, and an empty list shows none.
+public HTTPS addons; add LAN addons on the Brain host. `timeout_ms` is 500 to 15000.
+
+`catalogs` picks the catalog shelves shown under Lists, each `<type>:<catalog_id>` with type `movie`, `series`, `tv` or
+`anime`, at most 32. It replaces the stored pick: an empty list shows none, and leaving it out keeps the pick. Without
+one, a catalog-only addon shows every shelf, and an addon that also serves streams or subtitles shows none. Changing
+`url` clears the pick; sending the same one again keeps it. `AddonInfo.catalogs` in the reply lists every shelf the
+addon offers. A catalog that cannot be opened without a parameter, such as a search, is not one.
 
 - **Auth:** Setup.
 - **Body:** `SetupAddonUpdateRequest`
@@ -2918,7 +2936,8 @@ public HTTPS addons; add LAN addons on the Brain host. `timeout_ms` is 500 to 15
 ### `POST /api/v1/setup/addons/validate`
 
 **Check an addon and sample its streams.** Send either `id` or `url`. A failed check is a `200` with
-`valid: false`.
+`valid: false`. For a configured addon (`id`) that passes, `catalogs` lists its shelves as of now: an empty list means
+its manifest has none, and an absent one that this check says nothing about them.
 
 - **Auth:** Setup.
 - **Body:** `SetupAddonValidateRequest`
@@ -2934,7 +2953,7 @@ public HTTPS addons; add LAN addons on the Brain host. `timeout_ms` is 500 to 15
     id?: string, valid: boolean, status: "missing" | "unchecked" | "ok" | "invalid" | "unreachable",
     problem?: string, manifest_name?: string, sample_streams?: number, sample_torrents?: number,
     sample_links?: number, sample_nzb_only?: number, sample_login?: number, sample_base_url_mismatch?: number,
-    sample_no_size?: number, sample_unreachable?: number, warning?: string
+    sample_no_size?: number, sample_unreachable?: number, catalogs?: AddonCatalogChoice[], warning?: string
   }
   ```
 

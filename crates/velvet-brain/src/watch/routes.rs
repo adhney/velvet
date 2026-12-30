@@ -1622,12 +1622,9 @@ async fn start_for_viewer(
     // Snapshot the unit's current playhead lease BEFORE any slow scraping or debrid I/O.
     let existing = match viewer_id.as_deref() {
         Some(viewer) => {
-            let key = velvet_db::PlayheadKey::for_media(
-                viewer,
-                &wire_media_id,
-                wire_season,
-                wire_episode,
-            );
+            let key = state
+                .db
+                .playhead_key(viewer, &wire_media_id, wire_season, wire_episode);
             match state.db.playhead(&key).await {
                 Ok(found) => found,
                 Err(err) => {

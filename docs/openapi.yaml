@@ -286,9 +286,10 @@ paths:
         /api/v1/feed/{feed}`. With any lens parameter it runs a lens and returns a `DiscoveryPage`. Lists are comma
         separated and unknown parameters are refused. When the viewer may use at least one local library or enabled
         media server, the catalog also carries `library`, starts with whichever of the `library:movies`, `library:tv` and
-        `library:anime` categories apply, and is sent with `Cache-Control: private, no-store`. A viewer who may use
-        external sources also gets the enabled catalogs of Stremio addons as `addoncat:*` categories with `group: list`.
-        A catalog with addons configured is `private, no-store` too.
+        `library:anime` categories apply, and is sent with `Cache-Control: private, no-store`. Enabled catalogs of custom
+        Stremio addons follow as `addoncat:*` categories in the `list` group, for viewers allowed external sources only;
+        with any addon configured the catalog is also `private, no-store`. `addon_catalogs_warming` means an addon has not
+        answered yet, so ask again in a few seconds.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
@@ -407,9 +408,9 @@ paths:
       tags: [Browse and discovery]
       summary: "Anime seasons, genres, studios and lists"
       description: >-
-        Starts with a `library:anime` category when the viewer's own library covers anime, and ends with the viewer's
-        anime `addoncat:*` shelves, unless the catalog is empty. While any local library, media server or Stremio addon
-        is enabled, a catalog with categories is `Cache-Control: private, no-store`.
+        Starts with a `library:anime` category when the viewer's own library covers anime, and ends with the anime
+        `addoncat:*` categories of `GET /api/v1/discovery`, unless the catalog is empty. While any local library, media
+        server or custom addon is enabled, a catalog with categories is `Cache-Control: private, no-store`.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters: [{$ref: "#/components/parameters/Device"}, {$ref: "#/components/parameters/Profile"}]
@@ -432,11 +433,12 @@ paths:
         `library:{all,movies,tv,anime}`, or `library:{all,movies,tv,anime}:{recent,az}`). `device` lets a phone ask for
         a TV's `print_ready` badges; a TV bearer always means its own TV. `library:*` feeds list the viewer's own local
         and media-server titles, most recently added first unless `:az` or `sort` says otherwise. They are read live on
-        every request and sent with `Cache-Control: private, no-store`. `addoncat:<addon_id>:<type>:<catalog_id>` feeds
-        list one catalog of a Stremio addon, in the addon's order. The ID is at most 96 bytes; longer ones are never
-        offered. A viewer who may not use external sources gets an empty page, and the addon is not contacted. An addon
-        that doesn't answer gives the last cached page, or an empty one. Artwork is always a Brain path, never the
-        addon's own URL. Replies are `Cache-Control: private, no-store`.
+        every request and sent with `Cache-Control: private, no-store`. `addoncat:<addon_id>:<type>:<catalog>` feeds are
+        catalogs of custom Stremio addons. Treat the ID as opaque: it is at most 96 bytes, and `<catalog>` is a digest
+        when the addon's own catalog ID would not fit. They are `private, no-store` too. While an addon or its
+        manifest is unreachable, its last good page is served, or an empty one if there is none. Artwork is always a
+        Brain path, never the addon's own URL. Any `addoncat:*` feed is empty for a viewer who is not allowed external
+        sources.
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
@@ -453,7 +455,7 @@ paths:
         "200":
           description: Feed page.
           content: {application/json: {schema: {$ref: "#/components/schemas/FeedPageResponse"}}}
-        "400": {$ref: "#/components/responses/BadRequest", description: "Unknown studio or network shelf, an unknown `library:*` feed or `sort`, or an `addoncat:*` feed no configured addon serves."}
+        "400": {$ref: "#/components/responses/BadRequest", description: "Unknown studio or network shelf, an unknown `library:*` feed or `sort`, or an `addoncat:*` feed that names no enabled catalog of a configured addon."}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404":
@@ -782,7 +784,11 @@ paths:
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
-        - {name: tmdb_id, in: path, required: true, description: TMDb ID., schema: {type: integer, minimum: 0}}
+        - name: tmdb_id
+          in: path
+          required: true
+          description: "TMDb ID, or the IMDb ID (`tt…`) of a `series:tt…` card."
+          schema: {oneOf: [{type: integer, minimum: 0}, {type: string, pattern: "^tt[0-9]{1,12}$"}]}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
         - {$ref: "#/components/parameters/Prefetch"}
@@ -796,6 +802,9 @@ paths:
         "403":
           $ref: "#/components/responses/Error"
           description: "`CONTENT_BLOCKED`: the active profile can't see this title."
+        "404":
+          $ref: "#/components/responses/Error"
+          description: "`NO_EPISODE_LIST`: nothing lists the episodes of this IMDb-only show."
         "409": {$ref: "#/components/responses/ProfileChanged"}
         "502": {$ref: "#/components/responses/Error", description: "`UPSTREAM_ERROR`."}
 
@@ -808,7 +817,11 @@ paths:
       x-velvet-auth: household
       security: [{}, {enrolledBearer: []}]
       parameters:
-        - {name: tmdb_id, in: path, required: true, description: TMDb ID., schema: {type: integer, minimum: 0}}
+        - name: tmdb_id
+          in: path
+          required: true
+          description: "TMDb ID, or the IMDb ID (`tt…`) of a `series:tt…` card."
+          schema: {oneOf: [{type: integer, minimum: 0}, {type: string, pattern: "^tt[0-9]{1,12}$"}]}
         - {name: season, in: path, required: true, schema: {type: integer, minimum: 0}}
         - {$ref: "#/components/parameters/Device"}
         - {$ref: "#/components/parameters/Profile"}
@@ -821,6 +834,9 @@ paths:
         "403":
           $ref: "#/components/responses/Error"
           description: "`CONTENT_BLOCKED`: the active profile can't see this title."
+        "404":
+          $ref: "#/components/responses/Error"
+          description: "`NO_EPISODE_LIST`: nothing lists the episodes of this IMDb-only show."
         "409": {$ref: "#/components/responses/ProfileChanged"}
         "502": {$ref: "#/components/responses/Error", description: "`UPSTREAM_ERROR`."}
 
@@ -4536,7 +4552,7 @@ components:
         origin: {type: string}
         has_streams: {type: boolean}
         has_subtitles: {type: boolean}
-        has_catalogs: {type: boolean, default: false}
+        has_catalogs: {type: boolean, description: Offers discovery catalogs. Absent when false.}
         enabled: {type: boolean}
         importable: {type: boolean}
         default_selected: {type: boolean}
@@ -4870,6 +4886,9 @@ components:
       properties:
         categories: {type: array, items: {$ref: "#/components/schemas/DiscoveryCategory"}}
         library: {$ref: "#/components/schemas/LibraryDiscoverySummary"}
+        addon_catalogs_warming:
+          type: boolean
+          description: "A custom addon's manifest is still loading, so its categories may be missing. Absent when false."
     LibraryDiscoverySummary:
       type: object
       description: The viewer's local libraries and media servers. Absent when they may use none.
@@ -6815,6 +6834,12 @@ components:
         sample_base_url_mismatch: {type: integer, minimum: 0}
         sample_no_size: {type: integer, minimum: 0}
         sample_unreachable: {type: integer, minimum: 0}
+        catalogs:
+          type: array
+          items: {$ref: "#/components/schemas/AddonCatalogChoice"}
+          description: >-
+            Catalog shelves of the configured addon `id` when the check passes. Empty when its manifest has none, absent
+            when the check says nothing about them.
         warning: {type: string, description: "Advice, such as no playable stream in the sample."}
     SetupAddonsResponse:
       type: object

@@ -111,14 +111,15 @@ async fn lens_get(state: &BrainState, query: String, headers: &HeaderMap) -> Res
 }
 
 /// The legacy `GET /api/v1/discovery` catalog: static (byte-identical) when no
-/// local libraries, enabled media-server adapters, or Stremio addons exist,
-/// except that the Studios / Networks shelves only ship when TMDb can actually
-/// serve them. When the viewer has permitted local/adapter libraries,
-/// dynamically includes `library` metadata (and backwards-compatible
-/// `library:*` list entries for pre-Library-section clients). Enabled Stremio
-/// addon catalogs are appended under the `list` group unless the viewer has no
-/// external sources. Every viewer-dependent answer is sent with
-/// `Cache-Control: private, no-store`.
+/// local libraries, enabled media-server adapters, or enabled Stremio addon
+/// catalogs exist, except that the Studios / Networks shelves only ship when
+/// TMDb can actually serve them. When the viewer has permitted local/adapter
+/// libraries, dynamically includes `library` metadata (and backwards-compatible
+/// `library:*` list entries for pre-Library-section clients) with
+/// `Cache-Control: private, no-store`. Enabled Stremio addon catalogs are
+/// appended under the `list` group, for viewers allowed external sources only.
+/// With any addon configured the reply depends on the viewer, so it is never
+/// stored either.
 async fn legacy_catalog(state: &BrainState, headers: &HeaderMap) -> Response {
     static CATALOGS: [OnceLock<Payload>; 2] = [const { OnceLock::new() }; 2];
     let shelves = crate::series::tmdb_serves_shelves(&state.plugins);
@@ -130,34 +131,41 @@ async fn legacy_catalog(state: &BrainState, headers: &HeaderMap) -> Response {
             })
             .json_response(headers)
     };
-    let has_addons = state.plugins.has_addons();
-    if !state.has_local_libraries() && !state.adapters.has_enabled_adapters() && !has_addons {
+    let has_addons = state.plugins.active_addon_count() > 0;
+    let has_library = state.has_local_libraries() || state.adapters.has_enabled_adapters();
+    if !has_addons && !has_library {
         return static_reply();
     }
     let profile = match state.content_profile().await {
         Ok(p) => p,
         Err(err) => return err.into_response(),
     };
-    let summary = crate::library::discovery_summary(state, &profile).await;
-    if summary.is_none() && !has_addons {
-        return static_reply();
+    let addons = crate::series::viewer_addon_shelves(state, &profile).await;
+    let summary = if has_library {
+        crate::library::discovery_summary(state, &profile).await
+    } else {
+        None
+    };
+    let no_store = [(header::CACHE_CONTROL, "private, no-store")];
+    if summary.is_none() && addons.categories.is_empty() && !addons.warming {
+        return if has_addons {
+            (no_store, static_reply()).into_response()
+        } else {
+            static_reply()
+        };
     }
+    let mut categories = summary.as_ref().map_or_else(Vec::new, |summary| {
+        crate::library::legacy_list_categories(state, &profile, summary)
+    });
     let base = crate::series::served_discovery_catalog(shelves);
-    let mut categories = summary
-        .as_ref()
-        .map(|summary| crate::library::legacy_list_categories(state, &profile, summary))
-        .unwrap_or_default();
     categories.extend(base.categories.iter().cloned());
-    categories.extend(crate::series::addon_shelves(state, &profile).await);
+    categories.extend(addons.categories);
     let catalog = velvet_proto::DiscoveryCatalog {
         categories,
         library: summary,
+        addon_catalogs_warming: addons.warming,
     };
-    (
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(catalog),
-    )
-        .into_response()
+    (no_store, Json(catalog)).into_response()
 }
 
 pub async fn discovery_get(
