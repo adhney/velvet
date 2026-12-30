@@ -11826,6 +11826,62 @@ test("Browse keeps addon shelves beside the native anime catalog and picks up sh
   assert.equal(count("/api/v1/feed/"), shown);
 });
 
+test("a Browse check whose anime catalog fails keeps the native anime shelves and the open grid", async () => {
+  const shelf = (id, label, section = "anime") => ({ id, label, section, group: "list" });
+  const FILMS = shelf("lens:films", "Films");
+  const COURS = shelf("addoncat:lists:anime:cours", "Cours");
+  const NEW = shelf("addoncat:lists:anime:new", "New");
+  const legacy = shelf("popular_anime", "Legacy Anime");
+  const gems = shelf("hidden_gems", "Hidden Gems", "movies");
+  let main = { categories: [gems, legacy, COURS] };
+  let anime = { categories: [FILMS, COURS] };
+  const calls = [];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const p = String(url);
+      calls.push(p);
+      if (p === "/api/v1/discovery") return jsonReply(200, main);
+      if (p === "/api/v1/anime/discovery") return anime ? jsonReply(200, anime) : jsonReply(503, {});
+      return jsonReply(200, { items: [], rails: [], has_more: false });
+    },
+  });
+  const { api } = remote;
+  const feeds = () => calls.filter((p) => p.startsWith("/api/v1/feed/")).length;
+  const chips = () => plain(remote.elementById("shelf-chips").children.map((c) => c.textContent));
+  const revisit = async () => {
+    remote.elementById("mode-remote").dispatch("click");
+    remote.elementById("mode-browse").dispatch("click");
+    await settle();
+  };
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  api.selectSection("anime");
+  remote.elementById("shelf-groups").children.find((c) => c.textContent === "Lists").dispatch("click");
+  await settle();
+  assert.deepEqual(chips(), ["Films", "Cours"]);
+  const open = feeds();
+
+  anime = null;
+  await revisit();
+  assert.deepEqual(plain(api.browseView().shelves), ["hidden_gems", "lens:films", "addoncat:lists:anime:cours"]);
+  assert.deepEqual(chips(), ["Films", "Cours"]);
+
+  // The addon's own shelves still follow the main catalog.
+  main = { categories: [gems, legacy, COURS, NEW] };
+  await revisit();
+  assert.deepEqual(chips(), ["Films", "Cours", "New"]);
+  main = { categories: [gems, legacy] };
+  await revisit();
+  assert.deepEqual(chips(), ["Films"]);
+  assert.equal(feeds(), open, "the open grid was left alone");
+
+  // Only an answer replaces them.
+  anime = { categories: [] };
+  await revisit();
+  assert.deepEqual(chips(), ["Legacy Anime"]);
+});
+
 test("a Browse check that answers late never undoes a newer list", async () => {
   const shelf = (id) => ({ id, label: id, group: "list", section: "movies" });
   let hold = null;

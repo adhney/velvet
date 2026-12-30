@@ -1757,6 +1757,7 @@ impl VelvetDb {
                 items,
                 &Utc::now().to_rfc3339(),
                 &observed_at,
+                false,
             )
             .await?;
             return Ok(());
@@ -1773,6 +1774,7 @@ impl VelvetDb {
                 items,
                 &Utc::now().to_rfc3339(),
                 &observed_at,
+                false,
             )
             .await?;
             works::promote_catalog_domains(&conn, &self.cache, &merged).await
@@ -1806,21 +1808,60 @@ impl VelvetDb {
         items: &[MediaItem],
         observed_at: DateTime<Utc>,
     ) -> Result<Vec<MediaItem>> {
+        let merged = self.upsert_catalog_page(items, observed_at, None).await?;
+        Ok(merged.unwrap_or_default())
+    }
+
+    /// [`Self::upsert_catalog_items_observed`] for cards of a custom addon,
+    /// together with the `artwork:src:*` rows their Brain artwork paths need.
+    /// All of it is written, or, when `current` turns false before the commit,
+    /// none of it, and the answer is `None`. Artwork of another host never
+    /// stays in these rows: its URL can carry the addon's keys.
+    pub async fn upsert_addon_catalog_items(
+        &self,
+        items: &[MediaItem],
+        artwork_sources: &[(String, String)],
+        observed_at: DateTime<Utc>,
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Option<Vec<MediaItem>>> {
+        let addon = AddonCatalogWrite {
+            artwork_sources,
+            current,
+        };
+        self.upsert_catalog_page(items, observed_at, Some(addon))
+            .await
+    }
+
+    async fn upsert_catalog_page(
+        &self,
+        items: &[MediaItem],
+        observed_at: DateTime<Utc>,
+        addon: Option<AddonCatalogWrite<'_>>,
+    ) -> Result<Option<Vec<MediaItem>>> {
+        let is_current = || addon.as_ref().is_none_or(|addon| (addon.current)());
         if items.is_empty() {
-            return Ok(Vec::new());
+            return Ok(is_current().then(Vec::new));
         }
         let observed_at = observed_at.to_rfc3339();
         let conn = self.lock_write_conn().await?;
+        if !is_current() {
+            return Ok(None);
+        }
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin catalog upsert")?;
         let result = async {
+            let now = Utc::now().to_rfc3339();
+            if let Some(addon) = &addon {
+                insert_kv_if_absent(&conn, addon.artwork_sources, &now).await?;
+            }
             let merged = upsert_catalog_items_conn(
                 &conn,
                 &self.cache,
                 items,
-                &Utc::now().to_rfc3339(),
+                &now,
                 &observed_at,
+                addon.is_some(),
             )
             .await?;
             let pending = works::promote_catalog_domains(&conn, &self.cache, &merged).await?;
@@ -1828,12 +1869,16 @@ impl VelvetDb {
         }
         .await;
         match result {
+            Ok(_) if !is_current() => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Ok(None)
+            }
             Ok((merged, pending)) => {
                 self.commit_and_publish(&conn, "failed to commit catalog upsert", || {
                     pending.publish(&self.cache)
                 })
                 .await?;
-                Ok(merged)
+                Ok(Some(merged))
             }
             Err(err) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
@@ -1951,7 +1996,7 @@ impl VelvetDb {
             .context("failed to begin home rail transaction")?;
         let mut promoted = works::PendingIndex::default();
         let result: Result<()> = async {
-            let merged_items = upsert_catalog_items_conn(&conn, &self.cache, &rail.items, &now, &now).await?;
+            let merged_items = upsert_catalog_items_conn(&conn, &self.cache, &rail.items, &now, &now, false).await?;
             promoted = works::promote_catalog_domains(&conn, &self.cache, &merged_items).await?;
             let merged_rail = HomeRail {
                 items: merged_items,
@@ -2024,7 +2069,7 @@ impl VelvetDb {
             .context("failed to begin warm rail transaction")?;
         let mut promoted = works::PendingIndex::default();
         let result: Result<()> = async {
-            let merged_items = upsert_catalog_items_conn(&conn, &self.cache, &rail.items, &now, &observed_at.to_rfc3339()).await?;
+            let merged_items = upsert_catalog_items_conn(&conn, &self.cache, &rail.items, &now, &observed_at.to_rfc3339(), false).await?;
             promoted = works::promote_catalog_domains(&conn, &self.cache, &merged_items).await?;
             let merged_rail = HomeRail {
                 items: merged_items,
@@ -2483,18 +2528,7 @@ impl VelvetDb {
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin brain key/value batch transaction")?;
-        let result = async {
-            for (key, value) in entries {
-                conn.execute(
-                    "INSERT OR IGNORE INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3)",
-                    (key.clone(), value.clone(), now.clone()),
-                )
-                .await
-                .context("failed to write brain key/value batch entry")?;
-            }
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
+        let result = insert_kv_if_absent(&conn, entries, &now).await;
         if let Err(err) = result {
             let _ = conn.execute("ROLLBACK", ()).await;
             return Err(err);
@@ -5060,6 +5094,22 @@ fn is_local_artwork_path(path: &str) -> bool {
     path.starts_with("/api/v1/artwork/")
 }
 
+/// Artwork that is fetched from another host instead of from the Brain.
+pub fn is_external_artwork(path: &str) -> bool {
+    !path.starts_with('/') || path.starts_with("//")
+}
+
+fn drop_external_artwork(item: &mut MediaItem) {
+    for field in [
+        &mut item.poster_path,
+        &mut item.landscape_path,
+        &mut item.backdrop_path,
+        &mut item.clearlogo_path,
+    ] {
+        field.take_if(|path| is_external_artwork(path));
+    }
+}
+
 fn merge_artwork_path(existing: Option<String>, incoming: Option<String>) -> Option<String> {
     let existing = non_blank_opt(existing);
     let incoming = non_blank_opt(incoming);
@@ -5339,15 +5389,40 @@ fn decode_catalog_item(payload: &str) -> serde_json::Result<MediaItem> {
     Ok(item)
 }
 
+/// What a page of a custom addon adds to a catalog upsert.
+struct AddonCatalogWrite<'a> {
+    artwork_sources: &'a [(String, String)],
+    /// Whether the addon is still configured as when the page was asked for.
+    current: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+async fn insert_kv_if_absent(
+    conn: &Connection,
+    entries: &[(String, String)],
+    now: &str,
+) -> Result<()> {
+    for (key, value) in entries {
+        conn.execute(
+            "INSERT OR IGNORE INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3)",
+            (key.clone(), value.clone(), now.to_owned()),
+        )
+        .await
+        .context("failed to write brain key/value batch entry")?;
+    }
+    Ok(())
+}
+
 /// Upsert catalog items on an already-locked connection, merging each incoming
 /// item with any stored row (one batched `SELECT ... IN (...)` per chunk) and
-/// returning the merged items in input order.
+/// returning the merged items in input order. With `brain_artwork_only` no
+/// external artwork is kept, whichever side of the merge it is from.
 async fn upsert_catalog_items_conn(
     conn: &Connection,
     cache: &DbCache,
     items: &[MediaItem],
     now: &str,
     observed_at: &str,
+    brain_artwork_only: bool,
 ) -> Result<Vec<MediaItem>> {
     if items.is_empty() {
         return Ok(Vec::new());
@@ -5410,6 +5485,9 @@ async fn upsert_catalog_items_conn(
             None => item.clone(),
         };
         clear_catalog_progress(&mut merged);
+        if brain_artwork_only {
+            drop_external_artwork(&mut merged);
+        }
         if item.rating_source == Some(velvet_proto::RatingSource::Tmdb)
             && let Some(tmdb) = item.ids.tmdb
         {
@@ -5606,6 +5684,58 @@ mod tests {
 
         db.kv_set("hello", "world").await.unwrap();
         assert_eq!(db.kv_get("hello").await.unwrap().as_deref(), Some("world"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The addon is edited while its page is being written.
+    #[tokio::test]
+    async fn an_obsolete_addon_page_leaves_no_rows_and_no_artwork_mappings() {
+        let (db, path) = test_db("addon-page").await;
+        let card = |poster: Option<&str>| -> MediaItem {
+            serde_json::from_value(serde_json::json!({
+                "id": "movie:tt1", "ids": {"tmdb": null, "imdb": "tt1", "trakt": null},
+                "kind": "movie", "title": "One", "overview": "", "genres": [],
+                "poster_path": poster, "palette": AdaptivePalette::default()
+            }))
+            .unwrap()
+        };
+        let mapping = [(
+            "artwork:src:poster:a".to_owned(),
+            "https://a.test/".to_owned(),
+        )];
+        for valid_checks in 0..3 {
+            let asked = AtomicUsize::new(0);
+            let current = || asked.fetch_add(1, Ordering::SeqCst) < valid_checks;
+            let items = [card(Some("/api/v1/artwork/poster/a.webp"))];
+            let stored = db
+                .upsert_addon_catalog_items(&items, &mapping, Utc::now(), &current)
+                .await
+                .unwrap();
+            let kept = valid_checks == 2;
+            assert_eq!(stored.is_some(), kept, "{valid_checks}");
+            let row = db.get_catalog_item("movie:tt1").await.unwrap();
+            assert_eq!(row.is_some(), kept, "{valid_checks}");
+            let source = db.kv_get(&mapping[0].0).await.unwrap();
+            assert_eq!(source.is_some(), kept, "{valid_checks}");
+        }
+
+        // No side of the merge brings in artwork of another host.
+        let mut raw = card(Some("https://a.test/KEY/poster.jpg"));
+        raw.id = "movie:tt2".into();
+        for incoming_poster in [raw.poster_path.clone(), None] {
+            db.upsert_catalog_item(&raw).await.unwrap();
+            let incoming = MediaItem {
+                poster_path: incoming_poster,
+                ..raw.clone()
+            };
+            let stored = db
+                .upsert_addon_catalog_items(&[incoming], &[], Utc::now(), &|| true)
+                .await
+                .unwrap();
+            assert_eq!(stored.unwrap()[0].poster_path, None);
+            let row = db.get_catalog_item("movie:tt2").await.unwrap().unwrap();
+            assert_eq!(row.poster_path, None);
+        }
         let _ = std::fs::remove_file(path);
     }
 

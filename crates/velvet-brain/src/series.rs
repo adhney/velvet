@@ -403,21 +403,21 @@ fn artwork_fields(item: &mut MediaItem) -> [(ArtworkVariant, &mut Option<String>
     ]
 }
 
-/// Leave out an addon's artwork wherever the title it now goes by already has
-/// some that works, which merging the two would replace.
-pub(crate) async fn yield_to_stored_artwork(state: &BrainState, items: &mut [MediaItem]) {
+/// Give each card the artwork Velvet already has for the title it goes by, as
+/// far as that works. What an addon sent only fills the gaps.
+pub(crate) async fn prefer_stored_artwork(state: &BrainState, mut items: Vec<&mut MediaItem>) {
     let shared: Vec<&str> = items
         .iter()
         .filter(|item| item.ids.tmdb.is_some() || item.work_id.is_some())
         .map(|item| item.id.as_str())
         .collect();
-    let mut stored = state
+    let stored = state
         .db
         .get_catalog_items(&shared)
         .await
         .unwrap_or_default();
-    for item in items {
-        let Some(mut kept) = stored.remove(&item.id) else {
+    for item in &mut items {
+        let Some(mut kept) = stored.get(&item.id).cloned() else {
             continue;
         };
         // Merging never carries anything from a show to a film or back.
@@ -425,35 +425,80 @@ pub(crate) async fn yield_to_stored_artwork(state: &BrainState, items: &mut [Med
             continue;
         }
         state.strip_dead_artwork_paths(&mut kept).await;
+        for (_, field) in artwork_fields(&mut kept) {
+            field.take_if(|path| {
+                velvet_db::is_external_artwork(path)
+                    && velvet_artwork::validate_artwork_url(path).is_err()
+            });
+        }
+        if kept.poster_path.is_some() {
+            item.poster_has_title = kept.poster_has_title;
+            if kept.palette != AdaptivePalette::default() {
+                item.palette = kept.palette;
+            }
+        }
+        if kept.backdrop_path.is_some() {
+            item.backdrop_is_composed = kept.backdrop_is_composed;
+        }
         for ((_, field), (_, kept)) in artwork_fields(item)
             .into_iter()
             .zip(artwork_fields(&mut kept))
         {
             if kept.is_some() {
-                *field = None;
+                *field = kept.take();
             }
         }
     }
 }
 
+type ArtworkSource = (ArtworkVariant, String, String);
+
 /// Addon artwork URLs can carry the addon's own keys, so clients, the catalog
 /// and cached pages only ever get Brain artwork paths. Artwork the Brain
-/// would not fetch is left out.
-async fn proxy_addon_artwork(state: &BrainState, items: &mut [MediaItem]) {
-    yield_to_stored_artwork(state, items).await;
+/// would not fetch is left out. Returns the sources those paths need, which
+/// are not registered yet.
+pub(crate) fn proxy_artwork<'a>(
+    items: impl IntoIterator<Item = &'a mut MediaItem>,
+) -> Vec<ArtworkSource> {
     let mut sources = Vec::new();
     for item in items {
         for (variant, field) in artwork_fields(item) {
-            *field = field
-                .take()
-                .and_then(|url| state.deferred_artwork_record(variant, &url))
-                .map(|(path, source)| {
-                    sources.push(source);
-                    path
-                });
+            let Some(url) = field.take_if(|path| velvet_db::is_external_artwork(path)) else {
+                continue;
+            };
+            if let Some((path, source)) = crate::brain_artwork_record(variant, &url) {
+                sources.push(source);
+                *field = Some(path);
+            }
         }
     }
-    state.persist_artwork_sources(&sources).await;
+    sources
+}
+
+/// Store addon cards whose artwork went through [`proxy_artwork`], and only
+/// then register `sources`. `Ok(None)`, with nothing left behind, when
+/// `current` turned false on the way.
+pub(crate) async fn store_addon_cards(
+    state: &BrainState,
+    items: &[MediaItem],
+    sources: &[ArtworkSource],
+    observed_at: DateTime<Utc>,
+    current: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<Option<Vec<MediaItem>>> {
+    let rows: Vec<_> = sources
+        .iter()
+        .map(|(variant, sha, url)| (crate::artwork_source_kv_key(*variant, sha), url.clone()))
+        .collect();
+    let stored = state
+        .db
+        .upsert_addon_catalog_items(items, &rows, observed_at, current)
+        .await;
+    if !matches!(stored, Ok(None)) {
+        for source in sources {
+            state.defer_artwork(source);
+        }
+    }
+    stored
 }
 
 /// A feed id in the addon-catalog namespace that names no enabled shelf.
@@ -592,7 +637,17 @@ async fn cached_addon_page(
         .await
         .ok()
         .flatten()?;
-    let page = Arc::new(serde_json::from_str::<CachedFeedPage>(&raw).ok()?);
+    let mut page = serde_json::from_str::<CachedFeedPage>(&raw).ok()?;
+    // Written before addon artwork was proxied: its URLs can carry keys.
+    let raw_artwork = page.items.iter_mut().any(|item| {
+        artwork_fields(item)
+            .into_iter()
+            .any(|(_, path)| path.as_deref().is_some_and(velvet_db::is_external_artwork))
+    });
+    if raw_artwork {
+        return None;
+    }
+    let page = Arc::new(page);
     if let Some(shelf) = shelf {
         remember_addon_page(state, shelf, cache_key, &page, updated_at);
     }
@@ -699,7 +754,7 @@ async fn fetch_addon_catalog_feed_page(
         .page
         .map_or_else(Default::default, |page| (page.has_more, page.items.clone()));
     // Ids learned since the page was cached.
-    crate::imdb::adopt_known_ids(state, &mut items).await;
+    crate::imdb::adopt_known_titles(state, &mut items).await;
     let mut items = dedupe_by_id(items);
     overlay_feed_items(state, feed, &loaded.section, &mut items).await;
     Ok(FeedPageResponse {
@@ -780,7 +835,8 @@ async fn load_addon_page(
 }
 
 /// The addon was edited while its page was being read.
-struct ShelfChanged;
+#[derive(Debug)]
+pub(crate) struct ShelfChanged;
 
 /// Read one page from the addon and cache what it says. `None` when it does
 /// not answer; whatever was cached before then stays.
@@ -806,11 +862,10 @@ async fn read_addon_page(
     let mut items = fetched.items;
     resolve_kitsu_only_items(state, &mut items).await;
     crate::imdb::adopt_known_ids(state, &mut items).await;
-    let mut items = dedupe_by_id(items);
-    proxy_addon_artwork(state, &mut items).await;
+    let items = dedupe_by_id(items);
     let settled = Arc::new(CachedFeedPage {
         has_more: fetched.has_more,
-        items: settle_feed_items(state, feed, items, observed_at).await,
+        items: settle_addon_items(state, feed, shelf, items, observed_at).await?,
     });
     // Only the addon can say that its catalog is empty, not our being unable
     // to open any of its titles.
@@ -1210,7 +1265,41 @@ async fn settle_feed_items(
     mut items: Vec<MediaItem>,
     observed_at: chrono::DateTime<chrono::Utc>,
 ) -> Vec<MediaItem> {
-    for item in &mut items {
+    unify_feed_items(state, feed, &mut items).await;
+    let merged = state
+        .db
+        .upsert_catalog_items_observed(&items, observed_at)
+        .await;
+    merged_feed_items(feed, items, merged.ok())
+}
+
+/// [`settle_feed_items`] for a page of a custom addon. Its artwork mappings
+/// and catalog rows are written together, and only while the addon is still
+/// configured as when the page was asked for.
+pub(crate) async fn settle_addon_items(
+    state: &Arc<BrainState>,
+    feed: &str,
+    shelf: &velvet_plugins::AddonCatalogFeed,
+    mut items: Vec<MediaItem>,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<MediaItem>, ShelfChanged> {
+    prefer_stored_artwork(state, items.iter_mut().collect()).await;
+    let sources = proxy_artwork(&mut items);
+    unify_feed_items(state, feed, &mut items).await;
+    let current = || state.plugins.addon_catalog_is_current(shelf);
+    let merged = match store_addon_cards(state, &items, &sources, observed_at, &current).await {
+        Ok(None) => return Err(ShelfChanged),
+        Ok(merged) => merged,
+        Err(err) => {
+            tracing::debug!(feed, error = %err, "addon catalog upsert failed");
+            None
+        }
+    };
+    Ok(merged_feed_items(feed, items, merged))
+}
+
+async fn unify_feed_items(state: &Arc<BrainState>, feed: &str, items: &mut [MediaItem]) {
+    for item in items.iter_mut() {
         item.up_next = None;
         item.progress = None;
         item.watched = false;
@@ -1222,14 +1311,18 @@ async fn settle_feed_items(
         // This Season. No rating pass here: the TMDb score is what gets
         // cached and upserted; `fetch_feed_page` overlays AniList scores on
         // every read (a blank pending score must never pin for 12 hours).
-        crate::anime_enrich::unify_anime_cards_for_cache(state, &mut items, Some(state)).await;
+        crate::anime_enrich::unify_anime_cards_for_cache(state, items, Some(state)).await;
     }
+}
+
+fn merged_feed_items(
+    feed: &str,
+    mut items: Vec<MediaItem>,
+    merged: Option<Vec<MediaItem>>,
+) -> Vec<MediaItem> {
     // Serve and cache the merged rows so previously hydrated fields (Anime
     // kind, clearlogos, IMDb ids, ...) survive bare feed entries.
-    if let Ok(merged) = state
-        .db
-        .upsert_catalog_items_observed(&items, observed_at)
-        .await
+    if let Some(merged) = merged
         && merged.len() == items.len()
     {
         items = merged;

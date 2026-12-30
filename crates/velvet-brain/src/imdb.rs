@@ -142,9 +142,11 @@ pub(crate) async fn resolve_media_id(state: &BrainState, media_id: &str) -> Opti
             if let Ok(Some(mut card)) = state.db.get_catalog_item(media_id).await {
                 card.saved = false;
                 adopt(&mut card, id.clone());
-                crate::series::yield_to_stored_artwork(state, std::slice::from_mut(&mut card))
-                    .await;
-                let _ = state.db.upsert_catalog_item(&card).await;
+                crate::series::prefer_stored_artwork(state, vec![&mut card]).await;
+                let sources = crate::series::proxy_artwork([&mut card]);
+                let now = chrono::Utc::now();
+                let _ =
+                    crate::series::store_addon_cards(state, &[card], &sources, now, &|| true).await;
             }
             let _ = state.db.remember_imdb_title(kind, imdb, tmdb).await;
             return Some(id);
@@ -155,13 +157,35 @@ pub(crate) async fn resolve_media_id(state: &BrainState, media_id: &str) -> Opti
 }
 
 /// Give every IMDb-only card whose TMDb id is known locally that id. No
-/// network, whatever the length of the shelf.
-pub(crate) async fn adopt_known_ids(state: &BrainState, items: &mut [MediaItem]) {
+/// network, whatever the length of the shelf. Returns those cards.
+pub(crate) async fn adopt_known_ids<'a>(
+    state: &BrainState,
+    items: &'a mut [MediaItem],
+) -> Vec<&'a mut MediaItem> {
+    let mut adopted = Vec::new();
     for item in items {
         if let Some(id) = known_media_id(state, &item.id).await {
             adopt(item, id);
+            adopted.push(item);
         }
     }
+    adopted
+}
+
+/// [`adopt_known_ids`] for cards of a cached page, which then also show the
+/// artwork of the title they turned out to be instead of the addon's.
+pub(crate) async fn adopt_known_titles(state: &BrainState, items: &mut [MediaItem]) {
+    let mut adopted = adopt_known_ids(state, items).await;
+    if adopted.is_empty() {
+        return;
+    }
+    let cards = adopted.iter_mut().map(|item| &mut **item).collect();
+    crate::series::prefer_stored_artwork(state, cards).await;
+    let sources = crate::series::proxy_artwork(adopted);
+    for source in &sources {
+        state.defer_artwork(source);
+    }
+    state.persist_artwork_sources(&sources).await;
 }
 
 fn adopt(item: &mut MediaItem, id: String) {

@@ -706,6 +706,111 @@ async fn addon_artwork_is_proxied_and_never_replaces_what_a_title_has() {
     assert!(!row.contains("ADDONKEY"), "{row}");
 }
 
+/// Pages and catalog rows written before addon artwork was proxied hold the
+/// addon's own URLs. Neither a read nor a merge hands one on.
+#[tokio::test]
+async fn raw_artwork_stored_earlier_never_reaches_a_client() {
+    let (_root, state, lists) = brain(Some(OLD)).await;
+    let metas = json!({"metas": [
+        {"id": "tt0000001", "type": "movie", "name": "One"},
+        {"id": "tmdb:5", "type": "movie", "name": "Five"},
+    ]});
+    lists.catalog(200, metas.clone());
+    feed(&state, MOVIES).await;
+    let key = cached_pages(&state).await.remove(0);
+    let poison = |id: &str, background: &str| {
+        let kind = velvet_proto::MediaKind::Movie;
+        let mut card = crate::connections::bare_item(id.into(), kind, "Old".into());
+        card.ids.tmdb = velvet_db::parse_tmdb_media_id(id);
+        card.poster_path = Some("https://art.example.com/ADDONKEY/poster.jpg".into());
+        card.backdrop_path = Some(background.into());
+        card
+    };
+    // One URL the Brain can fetch, and some it would not.
+    let cards = [
+        poison("movie:tt0000001", "HTTPS:art.example.com/ADDONKEY/b.jpg"),
+        poison("movie:5", "http://192.168.1.20/ADDONKEY/b.jpg"),
+    ];
+    let row = json!({"has_more": false, "items": cards}).to_string();
+    let poison_all = async || {
+        for card in &cards {
+            state.db.upsert_catalog_item(card).await.unwrap();
+        }
+        state.db.kv_set(&key, &row).await.unwrap();
+        // Restarted: only the durable copies are left.
+        state.forget_feed_page(&key);
+    };
+
+    poison_all().await;
+    lists.catalog(500, json!({}));
+    let (code, _, page) = feed(&state, MOVIES).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(!page.to_string().contains("ADDONKEY"), "{page}");
+
+    poison_all().await;
+    lists.catalog(200, metas);
+    for read in ["fetched", "cached"] {
+        let (_, _, page) = feed(&state, MOVIES).await;
+        assert_eq!(ids(&page), ["movie:tt0000001", "movie:5"], "{read}");
+        assert!(!page.to_string().contains("ADDONKEY"), "{read}: {page}");
+        // What a known title showed is still shown, by way of the Brain.
+        let poster = page["items"][1]["poster_path"].as_str().unwrap();
+        assert!(poster.starts_with("/api/v1/artwork/"), "{poster}");
+        assert!(state.artwork_path_is_live(poster).await);
+    }
+    for id in ["movie:tt0000001", "movie:5"] {
+        let row = state.db.get_catalog_item(id).await.unwrap().unwrap();
+        let row = serde_json::to_string(&row).unwrap();
+        assert!(!row.contains("ADDONKEY"), "{row}");
+        assert!(!media(&state, id).await.1.to_string().contains("ADDONKEY"));
+    }
+    let row = state.db.kv_get(&key).await.unwrap().unwrap();
+    assert!(!row.contains("ADDONKEY"), "{row}");
+}
+
+/// The addon is edited after its answer was read, while the artwork of that
+/// answer is still being worked on.
+#[tokio::test]
+async fn an_edit_during_artwork_processing_leaves_nothing_to_inherit() {
+    let (_root, state, lists) = brain(Some(OLD)).await;
+    warm(&state).await;
+    let lookup = state.plugins.addon_catalog_feed(MOVIES).await;
+    let velvet_plugins::AddonCatalogLookup::Found(shelf) = lookup else {
+        panic!("no shelf");
+    };
+    let kind = velvet_proto::MediaKind::Movie;
+    let mut card = crate::connections::bare_item("movie:tt0000002".into(), kind, "Two".into());
+    card.poster_path = Some("https://art.example.com/ADDONKEY/poster.jpg".into());
+    let mappings = async || {
+        let keys = state.db.kv_keys_with_prefix("artwork:src:").await;
+        keys.unwrap().len()
+    };
+
+    let repoint = AddonChange::Upsert {
+        url: Some("https://lists.example.com/new/manifest.json".into()),
+        playback_links: false,
+        name: None,
+        timeout_ms: None,
+        create_only: false,
+        catalogs: None,
+    };
+    state.change_addon("lists", repoint, false).unwrap();
+    let now = chrono::Utc::now();
+    let settled = crate::series::settle_addon_items(&state, MOVIES, &shelf, vec![card], now);
+    assert!(settled.await.is_err());
+    assert_eq!(mappings().await, 0);
+    let row = state.db.get_catalog_item("movie:tt0000002").await.unwrap();
+    assert!(row.is_none(), "{row:?}");
+    assert!(state.pending_artwork.lock().unwrap().is_empty());
+
+    // The replacement lists the same title, without artwork.
+    let (_, _, page) = feed(&state, MOVIES).await;
+    assert_eq!(ids(&page), ["movie:tt0000002"]);
+    assert_eq!(page["items"][0]["poster_path"], Value::Null, "{page}");
+    assert_eq!(mappings().await, 0);
+    assert_eq!(lists.count("/new/catalog/movie/top.json"), 1);
+}
+
 /// Anime shelves of an addon show the scores the native ones show.
 #[tokio::test]
 async fn an_addon_anime_shelf_leaves_ratings_to_the_crosswalk() {
@@ -718,6 +823,72 @@ async fn an_addon_anime_shelf_leaves_ratings_to_the_crosswalk() {
     assert_eq!(ids(&page), ["anime:77"]);
     assert_eq!(page["items"][0]["rating"], Value::Null, "{page}");
     assert_eq!(page["items"][0]["rating_source"], "anilist");
+}
+
+/// Once AniList is known not to list a title, a TMDb vote takes over. What the
+/// addon calls `imdbRating` is none, and is not labelled as one.
+#[tokio::test]
+async fn an_addons_imdb_rating_is_never_labelled_as_tmdbs() {
+    let (_root, state, lists) = brain(Some(OLD)).await;
+    for tmdb in [77, 78] {
+        let key = format!("anime:xwalk:tmdb:{tmdb}");
+        state.db.kv_set(&key, "none").await.unwrap();
+    }
+    let kind = velvet_proto::MediaKind::Anime;
+    let mut voted = crate::connections::bare_item("anime:78".into(), kind, "Voted".into());
+    voted.ids.tmdb = Some(78);
+    voted.rating = Some(7.2);
+    voted.rating_source = Some(velvet_proto::RatingSource::Tmdb);
+    state.db.upsert_catalog_item(&voted).await.unwrap();
+    lists.catalog(
+        200,
+        json!({"metas": [
+            {"id": "tmdb:77", "type": "anime", "name": "Cours", "imdbRating": "8.5"},
+            {"id": "tmdb:78", "type": "anime", "name": "Voted", "imdbRating": "8.5"},
+        ]}),
+    );
+    for read in ["fetched", "cached"] {
+        let (_, _, page) = feed(&state, ANIME).await;
+        assert_eq!(page["items"][0]["rating"], 8.5, "{read}");
+        assert_eq!(page["items"][0]["rating_source"], Value::Null, "{read}");
+        let vote = page["items"][1]["rating"].as_f64().unwrap();
+        assert!((vote - 7.2).abs() < 0.01, "{read}: {vote}");
+        assert_eq!(page["items"][1]["rating_source"], "tmdb", "{read}");
+    }
+}
+
+/// Kitsu entries become `work:<id>` cards, which have no TMDb id to look the
+/// AniList score up by. It is read anew on every visit.
+#[tokio::test]
+async fn kitsu_cards_show_the_live_anilist_score_of_their_work() {
+    let (_root, state, lists) = brain(Some(OLD)).await;
+    let rate = async |rating: f32| {
+        let work = serde_json::from_value(json!({
+            "ids": {"anilist": 84}, "kind": "cour", "domain": "anime",
+            "title": "Cour", "rating": rating, "confidence": 1.0
+        }));
+        let evidence = [work.unwrap()];
+        let import = state.db.import_evidence("anilist", &evidence, &[], &[]);
+        import.await.unwrap();
+    };
+    rate(8.6).await;
+    let work_id = state.db.resolve_work_id("anilist", "anime", "84", None);
+    let work_id = work_id.await.unwrap().unwrap();
+    let alias = velvet_proto::EntityAlias::new("kitsu", "anime", "1", work_id);
+    state.db.upsert_alias(&alias).await.unwrap();
+    lists.catalog(
+        200,
+        json!({"metas": [{"id": "kitsu:1", "type": "anime", "name": "Cour", "imdbRating": "5.0"}]}),
+    );
+    for rating in [8.6, 9.1] {
+        rate(rating).await;
+        let (_, _, page) = feed(&state, ANIME).await;
+        assert_eq!(ids(&page), [format!("work:{work_id}")]);
+        let shown = page["items"][0]["rating"].as_f64().unwrap();
+        assert!((shown - f64::from(rating)).abs() < 0.01, "{shown}");
+        assert_eq!(page["items"][0]["rating_source"], "anilist");
+    }
+    assert_eq!(lists.count("/catalog/anime/cours.json"), 1);
 }
 
 fn pick(keys: &[&str]) -> AddonChange {
@@ -1182,6 +1353,61 @@ async fn a_title_keeps_its_artwork_when_an_addon_card_turns_out_to_be_it() {
     let (_, _, page) = feed(&state, ANIME).await;
     assert_eq!(ids(&page), ["movie:603"]);
     assert_eq!(page["items"][0]["kind"], "movie");
+}
+
+/// The same for a page that was cached before the id was learned: the card
+/// takes the artwork of the title along with its id, and keeps the addon's
+/// where that title has none.
+#[tokio::test]
+async fn a_cached_card_takes_the_artwork_of_the_title_it_turns_out_to_be() {
+    let (tmdb, _) = fake_tmdb().await;
+    let (_root, state, lists) = brain_with_tmdb(Some(OLD), Some(tmdb)).await;
+    lists.catalog(
+        200,
+        json!({"metas": [{
+            "id": "tt9999999", "type": "movie", "name": "Film",
+            "poster": "https://art.example.com/ADDONKEY/poster.jpg",
+            "background": "https://art.example.com/ADDONKEY/background.jpg",
+            "logo": "https://art.example.com/ADDONKEY/logo.png",
+        }]}),
+    );
+    let (_, _, before) = feed(&state, MOVIES).await;
+    assert_eq!(ids(&before), ["movie:tt9999999"]);
+    let before = &before["items"][0];
+
+    let kind = velvet_proto::MediaKind::Movie;
+    let mut card = crate::connections::bare_item("movie:9".into(), kind, "Film".into());
+    card.ids.tmdb = Some(9);
+    card.ids.imdb = Some("tt9999999".into());
+    card.poster_has_title = false;
+    let mut own = Vec::new();
+    for (variant, field) in [
+        (
+            velvet_artwork::ArtworkVariant::Poster,
+            &mut card.poster_path,
+        ),
+        (
+            velvet_artwork::ArtworkVariant::Backdrop,
+            &mut card.backdrop_path,
+        ),
+    ] {
+        let url = "https://image.tmdb.org/t/p/w500/own.jpg";
+        let (path, source) = state.deferred_artwork_record(variant, url).unwrap();
+        state.persist_artwork_sources(&[source]).await;
+        *field = Some(path.clone());
+        own.push(path);
+    }
+    state.db.upsert_catalog_item(&card).await.unwrap();
+
+    let (_, _, after) = feed(&state, MOVIES).await;
+    assert_eq!(ids(&after), ["movie:9"]);
+    assert_eq!(lists.count("/catalog/movie/top.json"), 1, "still cached");
+    let after = &after["items"][0];
+    assert_eq!(after["poster_path"], own[0]);
+    assert_eq!(after["poster_has_title"], false);
+    assert_eq!(after["backdrop_path"], own[1]);
+    assert_eq!(after["clearlogo_path"], before["clearlogo_path"]);
+    assert!(after["clearlogo_path"].is_string());
 }
 
 #[tokio::test]

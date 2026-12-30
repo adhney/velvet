@@ -3170,11 +3170,14 @@ impl BrainState {
         variant: ArtworkVariant,
         url: &str,
     ) -> Option<(String, (ArtworkVariant, String, String))> {
-        if velvet_artwork::validate_artwork_url(url).is_err() {
-            return None;
-        }
-        let sha = velvet_artwork::artwork_cache_key(variant, url);
-        let path = velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, &sha);
+        let (path, source) = brain_artwork_record(variant, url)?;
+        self.defer_artwork(&source);
+        Some((path, source))
+    }
+
+    /// Let the artwork route fetch `source` through on first request.
+    pub(crate) fn defer_artwork(&self, (variant, sha, url): &(ArtworkVariant, String, String)) {
+        let path = velvet_artwork::artwork_cache_path(&self.config.data_dir, *variant, sha);
         // Memo check only (no stat): an unknown-but-present file just gets a
         // harmless pending entry the artwork route never needs.
         if velvet_artwork::known_cached(&path).is_none() {
@@ -3185,10 +3188,8 @@ impl BrainState {
             if pending.len() >= MEMO_CAPACITY {
                 pending.clear();
             }
-            pending.insert(format!("{}/{sha}", variant.as_str()), url.to_string());
+            pending.insert(format!("{}/{sha}", variant.as_str()), url.clone());
         }
-        let brain_path = brain_artwork_path(variant, &sha);
-        Some((brain_path, (variant, sha, url.to_string())))
     }
 
     #[allow(dead_code)]
@@ -6679,6 +6680,18 @@ pub(crate) fn parse_anilist_id(media_id: &str) -> Option<u64> {
 pub(crate) fn parse_work_id(media_id: &str) -> Option<i64> {
     let raw = media_id.strip_prefix("work:")?;
     raw.parse::<i64>().ok().filter(|&id| id > 0)
+}
+
+/// The Brain path that stands for the artwork at `url`, and the source mapping
+/// that path needs. Neither is registered yet.
+pub(crate) fn brain_artwork_record(
+    variant: ArtworkVariant,
+    url: &str,
+) -> Option<(String, (ArtworkVariant, String, String))> {
+    velvet_artwork::validate_artwork_url(url).ok()?;
+    let sha = velvet_artwork::artwork_cache_key(variant, url);
+    let path = brain_artwork_path(variant, &sha);
+    Some((path, (variant, sha, url.to_string())))
 }
 
 pub(crate) fn artwork_source_kv_key(variant: ArtworkVariant, sha256: &str) -> String {

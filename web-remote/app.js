@@ -7657,6 +7657,7 @@
     groupKey: null,
     chipId: null,
     categories: [],
+    anime: [], // the last anime catalog that was answered
     feed: null,
     page: 0,
     hasMore: false,
@@ -7883,7 +7884,13 @@
         browse.warmTries++;
         browse.warmTimer = setTimeout(invalidateBrowseShelves, ADDON_WARM_RETRY_MS);
       }
-      const animeShelves = Array.isArray(anime?.categories) ? anime.categories : [];
+      const animeAnswered = Array.isArray(anime?.categories);
+      if (animeAnswered) browse.anime = anime.categories;
+      // No answer says nothing about the native shelves, so those stay. Which addon shelves
+      // there are is then up to the main catalog alone.
+      const animeShelves = animeAnswered
+        ? browse.anime
+        : browse.anime.filter((c) => !cleanString(c?.id)?.startsWith(ADDON_SHELF_PREFIX));
       const legacyAnime = Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section === "anime") : [];
       const categories = [
         ...(Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section !== "anime" && c?.section !== "wrestling") : []),
@@ -20998,6 +21005,7 @@
     browse.savedRemovals = null;
     browse.loaded = false;
     browse.categories = [];
+    browse.anime = [];
     browse.feed = null;
     browse.groupKey = null;
     browse.selection.clear();
