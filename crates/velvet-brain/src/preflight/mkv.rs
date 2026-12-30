@@ -1127,6 +1127,8 @@ fn apply_video(main: &TrackRec<'_>, tracks: &[TrackRec<'_>], facts: &mut Contain
     }
     .unwrap_or_default();
     facts.vcodec = vcodec;
+    facts.has_hevc_config =
+        vcodec == Some(VideoCodec::Hevc) && private.is_some_and(codec::is_usable_hevc_config);
     facts.width = main.width.or(cfg.width);
     facts.height = main.height.or(cfg.height);
     // The bitstream's own configuration beats container metadata, so a
@@ -1858,6 +1860,19 @@ mod tests {
     }
 
     // ----- tests -----------------------------------------------------------------------
+
+    #[test]
+    fn hevc_config_presence_follows_the_codec_private_header() {
+        let sps = crafted_hevc_sps(9, 16, 9);
+        let good = simple(&[hevc(hvcc_with_sps(&sps, &[])), aac(2)]);
+        assert!(good.has_hevc_config);
+        let missing = simple(&[hevc(Vec::new()), aac(2)]);
+        assert!(!missing.has_hevc_config);
+        let mut damaged = hvcc_with_sps(&sps, &[]);
+        damaged.truncate(damaged.len() - 4);
+        let cut = simple(&[hevc(damaged), aac(2)]);
+        assert!(!cut.has_hevc_config);
+    }
 
     #[test]
     fn hdr10_with_and_without_matroska_colour() {

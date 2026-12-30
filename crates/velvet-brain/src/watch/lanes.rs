@@ -55,6 +55,8 @@ pub struct SourceFacts {
     pub size_bytes: Option<u64>,
     /// Came from a byte probe (not guessed from a file name).
     pub verified: bool,
+    /// HEVC only: container carries a usable `hvcC` (v1, >= 23 bytes) or Annex B header.
+    pub has_hevc_config: bool,
 }
 
 impl SourceFacts {
@@ -96,6 +98,7 @@ impl SourceFacts {
             cues: facts.cues,
             size_bytes: facts.size_bytes,
             verified: true,
+            has_hevc_config: facts.has_hevc_config,
         }
         .with_audio_hints(tv_audio_track, is_anime, preferred_audio_lang)
     }
@@ -359,6 +362,9 @@ pub struct VideoCopy {
     pub tag_hvc1: bool,
     /// Strip Dolby Vision RPU (62) and EL (63) NAL units: profile 7 → its HDR10 base.
     pub strip_dv: bool,
+    /// Container carries a usable HEVC header (`hvcC` v1 >= 23 bytes or Annex B).
+    /// `ffmpeg`'s `filter_units` BSF drops all video frames when extradata is absent.
+    pub hevc_has_config: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -622,6 +628,7 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
         let video = VideoCopy {
             tag_hvc1: src.vcodec == Some(VideoCodec::Hevc),
             strip_dv: src.dv_profile == Some(7),
+            hevc_has_config: src.has_hevc_config,
         };
         let audio = match main_audio {
             None => AudioPlan::None,
@@ -862,7 +869,8 @@ mod tests {
             Lane::Remux {
                 video: VideoCopy {
                     tag_hvc1: true,
-                    strip_dv: false
+                    strip_dv: false,
+                    ..
                 },
                 audio: AudioPlan::Copy,
                 playlist: PlaylistKind::Event
@@ -902,7 +910,8 @@ mod tests {
             Lane::Remux {
                 video: VideoCopy {
                     tag_hvc1: true,
-                    strip_dv: true
+                    strip_dv: true,
+                    ..
                 },
                 ..
             }
@@ -912,12 +921,43 @@ mod tests {
             hdr: HdrFormat::DvHdr10,
             ..mkv_hevc()
         };
+        let hevc_with_cfg = SourceFacts {
+            has_hevc_config: true,
+            ..dv8.clone()
+        };
+        assert!(matches!(
+            plan_lane(&hevc_with_cfg, &safari(), &env(Locality::Lan), false).lane,
+            Lane::Remux {
+                video: VideoCopy {
+                    tag_hvc1: true,
+                    strip_dv: false,
+                    hevc_has_config: true,
+                },
+                ..
+            }
+        ));
+        let hevc_no_cfg = SourceFacts {
+            has_hevc_config: false,
+            ..dv8.clone()
+        };
+        assert!(matches!(
+            plan_lane(&hevc_no_cfg, &safari(), &env(Locality::Lan), false).lane,
+            Lane::Remux {
+                video: VideoCopy {
+                    tag_hvc1: true,
+                    strip_dv: false,
+                    hevc_has_config: false,
+                },
+                ..
+            }
+        ));
         assert!(matches!(
             plan_lane(&dv8, &safari(), &env(Locality::Lan), false).lane,
             Lane::Remux {
                 video: VideoCopy {
                     tag_hvc1: true,
-                    strip_dv: false
+                    strip_dv: false,
+                    ..
                 },
                 ..
             }

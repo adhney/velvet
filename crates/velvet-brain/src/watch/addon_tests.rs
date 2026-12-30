@@ -1023,6 +1023,7 @@ async fn ffmpeg_reads_the_loopback_with_longer_waits_and_is_told_nothing_of_the_
         video: lanes::VideoCopy {
             tag_hvc1: false,
             strip_dv: false,
+            hevc_has_config: false,
         },
         audio: lanes::AudioPlan::Aac { night: false },
         playlist: PlaylistKind::Event,

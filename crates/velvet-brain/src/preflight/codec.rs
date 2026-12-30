@@ -233,6 +233,55 @@ pub fn parse_dovi(rec: &[u8]) -> Option<DoviConfig> {
 // H.265 / HEVC
 // ---------------------------------------------------------------------------------------
 
+/// Whether container codec private data carries a usable HEVC decoder header, so
+/// `ffmpeg`'s `filter_units` BSF can run. Without usable extradata it drops every
+/// video frame. Usable means either:
+/// - a version 1 `hvcC` record of at least 23 bytes in which every declared array and
+///   NAL unit lies fully inside the record (with zero arrays, the length size must be 4), or
+/// - Annex B parameter sets that include a VPS, an SPS and a PPS.
+pub fn is_usable_hevc_config(rec: &[u8]) -> bool {
+    if is_annex_b(rec) {
+        let (mut vps, mut sps, mut pps) = (false, false, false);
+        for nal in AnnexB::new(rec) {
+            match nal.first().map(|b| (b >> 1) & 0x3f) {
+                Some(32) => vps = true,
+                Some(33) => sps = true,
+                Some(34) => pps = true,
+                _ => {}
+            }
+        }
+        return vps && sps && pps;
+    }
+    if rec.len() < 23 || rec[0] != 1 {
+        return false;
+    }
+    let arrays = rec[22];
+    if arrays == 0 {
+        return rec[21] & 0x03 == 0x03;
+    }
+    let mut pos = 23usize;
+    for _ in 0..arrays {
+        let Some(count) = be16(rec, pos + 1) else {
+            return false;
+        };
+        pos += 3;
+        for _ in 0..count {
+            let Some(len) = be16(rec, pos) else {
+                return false;
+            };
+            pos += 2;
+            let Some(end) = pos.checked_add(usize::from(len)) else {
+                return false;
+            };
+            if end > rec.len() {
+                return false;
+            }
+            pos = end;
+        }
+    }
+    true
+}
+
 /// Parse an `HEVCDecoderConfigurationRecord` (`hvcC`, Matroska `V_MPEGH/ISO/HEVC`
 /// `CodecPrivate`). Annex B parameter sets (some muxers write those instead) are
 /// accepted too.
@@ -1516,6 +1565,46 @@ pub(super) mod tests {
     /// A real x265 4.3 HLG encode: 642x364 (648x368 coded, conformance window 3/2),
     /// three temporal sub-layers, default scaling lists, full range, BT.2020/HLG.
     pub const X265_HLG_SUBLAYERS_SPS: &str = "42010402200000030090000003000003005a0000a005120171c96d965652b2959649395e02dc244824100000030010000003032080";
+
+    #[test]
+    fn usable_hevc_config_rejects_missing_and_damaged_headers() {
+        let good = hex(X265_HDR10_HVCC);
+        assert!(is_usable_hevc_config(&good));
+        // Version 1, 23 bytes, 0 arrays, 4-byte NAL lengths: usable by filter_units.
+        let mut zero_arrays = vec![0u8; 23];
+        zero_arrays[0] = 1;
+        zero_arrays[21] = 0x0f;
+        assert!(is_usable_hevc_config(&zero_arrays));
+        // Annex B parameter sets with VPS, SPS and PPS are usable.
+        let annex = [
+            0, 0, 0, 1, 0x40, 0x01, 0x0c, // VPS
+            0, 0, 1, 0x42, 0x01, 0x01, // SPS
+            0, 0, 0, 1, 0x44, 0x01, 0xc0, // PPS
+        ];
+        assert!(is_usable_hevc_config(&annex));
+        // Empty, truncated, or wrong-version records are not usable.
+        assert!(!is_usable_hevc_config(&[]));
+        assert!(!is_usable_hevc_config(&good[..22]));
+        let mut wrong_ver = good.clone();
+        wrong_ver[0] = 2;
+        assert!(!is_usable_hevc_config(&wrong_ver));
+
+        // Damaged headers: filter_units would drop every video frame.
+        // 1. Arrays cut short.
+        assert!(!is_usable_hevc_config(&good[..good.len() - 4]));
+        // 2. Arrays are garbage.
+        let mut garbage = good.clone();
+        garbage[22] = 0xff;
+        garbage[23..].fill(0xff);
+        assert!(!is_usable_hevc_config(&garbage));
+        // 3. A start code only.
+        assert!(!is_usable_hevc_config(&[0, 0, 0, 1]));
+        assert!(!is_usable_hevc_config(&[0, 0, 1]));
+        // 4. Version byte, then all zeros (0 arrays, length size not 4).
+        let mut zeros = vec![0u8; 23];
+        zeros[0] = 1;
+        assert!(!is_usable_hevc_config(&zeros));
+    }
 
     #[test]
     fn real_x265_hdr10_hvcc() {

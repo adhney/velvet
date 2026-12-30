@@ -640,6 +640,7 @@ impl Fake {
                 video: lanes::VideoCopy {
                     tag_hvc1: false,
                     strip_dv: false,
+                    hevc_has_config: false,
                 },
                 audio: lanes::AudioPlan::Aac { night: false },
                 playlist,
@@ -2230,6 +2231,7 @@ async fn embedded_mkv_subtitles_serve_windowed_vtt_hls_segments_and_keep_idle_cl
                     video: lanes::VideoCopy {
                         tag_hvc1: false,
                         strip_dv: false,
+                        hevc_has_config: false,
                     },
                     audio: AudioPlan::Copy,
                 },

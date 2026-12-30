@@ -408,4 +408,7 @@ pub struct ContainerFacts {
     /// MP4 only: the main video track's sample entry (`hvc1`, `hev1`, `avc1`…). Apple
     /// players take HEVC in MP4 only as `hvc1`, so the Watch Here direct lane needs it.
     pub video_sample_entry: Option<[u8; 4]>,
+    /// HEVC only: container codec private data has a usable `hvcC` (v1, >= 23 bytes)
+    /// or raw Annex B parameter sets, so `ffmpeg` bitstream filters can safely run.
+    pub has_hevc_config: bool,
 }

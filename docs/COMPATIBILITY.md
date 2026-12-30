@@ -28,7 +28,7 @@ On macOS and Windows, prefer the native installer over Docker Desktop so LAN mul
 
 - **Zero-install browser app:** Open `http://<brain-lan-ip>:7420/remote` in Safari or Chrome (or scan the QR code under **Settings → Remote & Brain → Phone Remote & pairing** on your TV). Add to Home Screen as a PWA on iOS or Android.
 - **Away from home:** With Tailscale on your brain host and phone or laptop, open `http://<tailscale-address>:7420/remote` ([getvelvet.tv/away](https://getvelvet.tv/away)). Never port-forward `7420`.
-- **Watch Here browser playback:** Remuxes or relays video untouched (`-c:v copy`; requires `ffmpeg` on the brain host for MKV remuxing and stereo/Night mix audio downmix), with external player handoff to Infuse, VLC, or IINA. See [Watch Here & Handoff](HANDOFF.md).
+- **Watch Here browser playback:** Remuxes or relays video untouched (`-c:v copy`; requires `ffmpeg` on the brain host for MKV remuxing and stereo/Night mix audio downmix), with external player handoff to Infuse, VLC, or IINA. The browser HEVC stream drops Dolby Vision RPU and enhancement-layer NAL units when the source has a usable HEVC header; HLS keeps profile 8 data, and a file without a usable header keeps its Dolby Vision data. See [Watch Here & Handoff](HANDOFF.md).
 
 ## Playback & audio
 

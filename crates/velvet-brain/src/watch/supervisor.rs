@@ -344,7 +344,14 @@ pub fn remux_stream_argv(args: &RemuxArgs) -> Vec<String> {
     if args.video.tag_hvc1 {
         argv.extend(["-tag:v".into(), "hvc1".into()]);
     }
-    if args.video.strip_dv {
+    // Browsers on the MSE path get the HDR10 base layer for every Dolby Vision
+    // profile that has one (7 and 8). Browsers decode the base layer and do not
+    // use the RPU. HLS playlists keep profile 8 RPUs.
+    // Guard: only run filter_units on HEVC when the source has a usable HEVC header;
+    // without extradata ffmpeg drops every video frame (audio-only HTTP 200).
+    if (args.video.strip_dv || args.video.tag_hvc1)
+        && (!args.video.tag_hvc1 || args.video.hevc_has_config)
+    {
         argv.extend(["-bsf:v".into(), "filter_units=remove_types=62|63".into()]);
     }
     match args.audio {
@@ -569,6 +576,7 @@ mod tests {
             video: VideoCopy {
                 tag_hvc1: true,
                 strip_dv: true,
+                hevc_has_config: true,
             },
             audio: AudioPlan::Aac { night: true },
             audio_index: 2,
@@ -663,6 +671,7 @@ mod tests {
             video: VideoCopy {
                 tag_hvc1: false,
                 strip_dv: false,
+                hevc_has_config: false,
             },
             audio: AudioPlan::Copy,
             playlist: PlaylistKind::Event,
@@ -727,5 +736,65 @@ mod tests {
             assert!(joined.contains(must), "missing {must:?} in {joined}");
         }
         assert!(!joined.contains("-hls_time"));
+    }
+
+    #[test]
+    fn mse_stream_strips_dv_rpu_only_when_hevc_header_is_usable() {
+        // Profile 8 / undeclared DV HEVC with a usable header: MSE strips NAL 62|63, HLS keeps it.
+        let dv8 = RemuxArgs {
+            video: VideoCopy {
+                tag_hvc1: true,
+                strip_dv: false,
+                hevc_has_config: true,
+            },
+            ..args()
+        };
+        let stream = remux_stream_argv(&dv8).join(" ");
+        assert_eq!(
+            stream
+                .matches("-bsf:v filter_units=remove_types=62|63")
+                .count(),
+            1
+        );
+        let hls = remux_argv(&dv8).join(" ");
+        assert!(!hls.contains("remove_types"));
+
+        // Headerless HEVC must NOT run filter_units on MSE (ffmpeg would drop all video frames).
+        for strip_dv in [false, true] {
+            let headerless = RemuxArgs {
+                video: VideoCopy {
+                    tag_hvc1: true,
+                    strip_dv,
+                    hevc_has_config: false,
+                },
+                ..args()
+            };
+            assert!(
+                !remux_stream_argv(&headerless)
+                    .join(" ")
+                    .contains("remove_types"),
+                "headerless HEVC (strip_dv={strip_dv}) must skip filter_units"
+            );
+        }
+
+        // Non-HEVC video is untouched on MSE.
+        let avc = RemuxArgs {
+            video: VideoCopy {
+                tag_hvc1: false,
+                strip_dv: false,
+                hevc_has_config: false,
+            },
+            ..args()
+        };
+        assert!(!remux_stream_argv(&avc).join(" ").contains("remove_types"));
+
+        // Profile 7 with usable header strips once (never duplicated).
+        assert_eq!(
+            remux_stream_argv(&args())
+                .join(" ")
+                .matches("remove_types=62|63")
+                .count(),
+            1
+        );
     }
 }

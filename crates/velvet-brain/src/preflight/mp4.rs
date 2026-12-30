@@ -293,6 +293,7 @@ struct Entry {
     height: u16,
     channels: Option<u8>,
     config: Option<VideoConfig>,
+    has_hevc_config: bool,
     colr: Option<Colour>,
     static_metadata: bool,
     dovi: Option<DoviConfig>,
@@ -535,7 +536,10 @@ fn parse_visual(format: [u8; 4], body: &[u8]) -> Entry {
     for c in boxes(body.get(78..).unwrap_or(&[])).filter(|c| c.complete) {
         match &c.typ {
             b"avcC" => e.config = codec::parse_avcc(c.body),
-            b"hvcC" => e.config = codec::parse_hvcc(c.body),
+            b"hvcC" => {
+                e.has_hevc_config |= codec::is_usable_hevc_config(c.body);
+                e.config = codec::parse_hvcc(c.body);
+            }
             b"av1C" => e.config = codec::parse_av1c(c.body),
             b"vpcC" => e.config = codec::parse_vpcc(c.body),
             b"dvcC" | b"dvvC" | b"dvwC" => e.dovi = e.dovi.or_else(|| codec::parse_dovi(c.body)),
@@ -851,6 +855,7 @@ fn apply_video(main: &Trak, movie: &Movie, facts: &mut ContainerFacts) {
     let vcodec = video_codec(entry.format, entry.object_type);
     facts.vcodec = vcodec;
     facts.video_sample_entry = vcodec.map(|_| entry.format);
+    facts.has_hevc_config = vcodec == Some(VideoCodec::Hevc) && entry.has_hevc_config;
     let entry_size = (entry.width > 0 && entry.height > 0)
         .then(|| (u32::from(entry.width), u32::from(entry.height)));
     let size = entry_size.or(main.tkhd_size.filter(|(w, h)| *w > 0 && *h > 0));
@@ -1461,6 +1466,31 @@ mod tests {
         assert_eq!(len, moov.len() as u64, "the small tail is fetched whole");
         bytes.insert(offset, moov);
         check_main(&done(parse_mp4(&bytes)));
+    }
+
+    #[test]
+    fn hevc_config_presence_follows_the_hvcc_box() {
+        let facts_for = |children: &[Vec<u8>]| {
+            let entry = visual(b"hvc1", 3840, 2160, children);
+            let f = [
+                ftyp(),
+                movie_box(&[trak(
+                    1,
+                    true,
+                    b"vide",
+                    "und",
+                    entry,
+                    &[stts(&[(10, 1001)])],
+                    None,
+                )]),
+            ]
+            .concat();
+            done(parse_mp4(&sparse(&f)))
+        };
+        let hvcc = hvcc_with_sps(&crafted_hevc_sps(9, 16, 9), &[]);
+        assert!(facts_for(&[bx(b"hvcC", &hvcc)]).has_hevc_config);
+        assert!(!facts_for(&[]).has_hevc_config);
+        assert!(!facts_for(&[bx(b"hvcC", &hvcc[..hvcc.len() - 4])]).has_hevc_config);
     }
 
     #[test]
